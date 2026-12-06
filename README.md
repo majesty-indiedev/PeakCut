@@ -255,6 +255,21 @@ docker compose up -d --build
 - There are no limits on upload size, video length, recordings, creators or storage unless you set them in
   `.env`. Five videos can be sent at once. Request sizes are always capped, so junk can't fill the memory.
 
+## Posting an original video
+
+Use **Upload** to select a video, then **Prepare original** instead of **Make clips**. Once it is ready, choose
+**Post original** on the video. Add a title, description and hashtags, select connected accounts (or select all),
+then post now or schedule a time. **Save draft** keeps the post text without publishing.
+
+Originals skip speech recognition, AI calls and clip rendering, including videos with no speech or audio. The
+uploaded file is kept at its original size and quality. YouTube receives the full video without an added Shorts
+tag; Instagram uses its Reel connection and TikTok uses its existing video connection. Those platforms still
+decide whether the video's length, format and account permissions are supported.
+
+Existing uploads also offer **Post original** when their full source is still on disk. Their clips and post text
+stay separate. No migration or backfill is needed; an original draft is created when opened. Prepared originals
+are excluded from automatic source cleanup. Deleting the source or video still removes the ability to post it.
+
 ## Tests
 
 ```bash
