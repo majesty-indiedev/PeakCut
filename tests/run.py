@@ -61,6 +61,7 @@ def main() -> int:
                 ("no sign-in, and the AI key from the dashboard", ["tests/test_local.py"]),
                 ("Hindi and Urdu captions in Roman letters", ["tests/test_roman.py"]),
                 ("turning captions off and back on", ["tests/test_captions.py"]),
+                ("ASS subtitle rendering", ["tests/test_render.py"]),
                 ("connecting YouTube, Instagram and TikTok", ["tests/test_connect.py"]),
                 ("the new-version notice", ["tests/test_updates.py"]),
                 ("no limits by default", ["tests/test_limits.py"]),
@@ -70,6 +71,7 @@ def main() -> int:
                 ("waiting out AI rate limits", ["tests/test_retry.py"]),
                 ("knowing which game a stream is", ["tests/test_games.py"]),
                 ("finding the facecam in a gaming stream", ["tests/test_facecam.py"]),
+                ("a small facecam in a busy game, wherever it is", ["tests/test_facecam_positions.py"]),
                 ("recording time: the buffer knows where each piece sits", ["tests/test_live_times.py"]),
                 ("fresh installs: ffmpeg, the speech model, AI errors", ["tests/test_tools.py"]),
                 ("the storage folder: full drive, open, move", ["tests/test_storage.py"]),
@@ -95,9 +97,11 @@ def main() -> int:
                 ("channel links and auto-record back-off", ["tests/test_channel_links.py"]),
                 ("live always gives a clip, hand clips always titled", ["tests/test_live_floor.py"]),
                 ("live now: find a streamer, clip 24/7", ["tests/test_discover.py"]),
+                ("rising now: your streamers' fastest-growing new videos", ["tests/test_rising.py"]),
                 ("clip anyway when nothing was found", ["tests/test_clip_anyway.py"]),
                 ("yt-dlp errors in plain words", ["tests/test_friendly_errors.py"]),
                 ("live clips keep their footage while waiting", ["tests/test_live_buffer.py"]),
+                ("buffered quality review of live recordings", ["tests/test_live_review.py"]),
                 ("the recorder service runs ffmpeg apart from the app", ["tests/test_recorder.py"]),
                 ("a live recording carries on through an app restart", ["tests/test_recorder_restart.py"]),
                 ("live recording without the recorder: drop, reconnect, end", ["tests/test_recorder_local.py"]),
@@ -112,7 +116,11 @@ def main() -> int:
                 ("live recording gets past the opening ad, and says when it is stuck", ["tests/test_live_recovery.py"]),
                 ("updating from an older PeakCut: everything is still there", ["tests/test_upgrade.py"]),
                 ("the app icon and the updated message", ["tests/test_app_icon.py"]),
-                ("no working AI key, no clipping", ["tests/test_need_key.py"])]
+                ("no working AI key, no clipping", ["tests/test_need_key.py"]),
+                ("models on this machine that think first; downloads retry a locked file", ["tests/test_local_models.py"]),
+                ("clip timestamps stay in order before ffmpeg runs", ["tests/test_clip_timestamps.py"]),
+                ("one clip out of a long HLS video (Twitch)", ["tests/test_hls_section.py"]),
+                ("a clip starts where it was cut, not on a repeated frame", ["tests/test_clip_start.py"])]
         for name, args in runs:
             print(f"\n=== {name} ===", flush=True)
             r = subprocess.run([sys.executable, *args], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")

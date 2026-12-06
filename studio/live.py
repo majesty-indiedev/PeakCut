@@ -11,8 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
-from . import (adskip, alerts, auth, brain, capture, config, creators, ctx, facecam, games, hashtags, jobs, load, media,
-               render, transcribe, usage)
+from . import (adskip, ai, alerts, auth, brain, capture, config, creators, ctx, facecam, games, hashtags, jobs, load, media,
+               render, review, transcribe, usage)
 
 # ":username!user@host PRIVMSG #channel :the message"
 _NICK = re.compile(r"(?m)^:([A-Za-z0-9_]{2,25})!")
@@ -26,6 +26,11 @@ QUIET_MAX = 600       # ...but only ask the AI when something happened, or at mo
 WINDOW = 240          # seconds of transcript shown to the AI per check
 CHAT_KEEP = 600       # seconds of chat names kept: only the last few minutes are ever read
 SR = 16000
+# Buffered quality review (a creator's setting, off by default)
+REVIEW_OVERLAP = 60   # a batch starts at least this much before the last one ended (more when clips may be longer)
+REVIEW_TRIES = 3      # a batch the AI could not look at is tried this many times, then let go
+REVIEW_RETRY = 60     # seconds between those tries
+REVIEW_STEP, CHECK_STEP = 10, 2       # a frame every this many seconds: the whole batch, then the picked moment
 
 
 class NotLive(Exception):
@@ -214,6 +219,13 @@ class Session:
         self.facecam_box = None       # where the webcam is, found once the first clip is made
         self.facecam_checked = False  # the look is made once, even when it finds nothing
         self.ai_busy = 0.0            # when the AI check now running was started, 0 when none is
+        self.review_end = 0.0         # buffered review: everything up to this second has been reviewed
+        self.review_tries = 0         # failed tries at the batch now due
+        self.review_after = 0.0       # clock time before which a failed batch is not tried again
+        self.review_pick = None       # (batch end, moment) when only its close check is still to be done
+        self.review_gen = 0           # moves on while the review is off, so a check still running is thrown away
+        self.review_pics = {}         # the batch's pictures, kept while it waits to be tried again
+        self.review_no = []           # moments the close check turned down: the overlap must not pay for them twice
 
     def _ask_ai(self, window=None, why=None):
         """Ask the AI on its own thread, so a slow answer never stops the recording.
@@ -222,7 +234,8 @@ class Session:
         runs at a time; if the running one is stuck far past its own timeout, a new one is let through.
         """
         now = time.time()
-        if self.ai_busy and now - self.ai_busy < config.LIVE_AI_TIMEOUT + 60:
+        # a buffered review makes several calls and is never doubled up: its footage is only held for one at a time
+        if self.ai_busy and (self.settings.get("live_review") or now - self.ai_busy < config.LIVE_AI_TIMEOUT + 60):
             return
 
         def work():
@@ -497,8 +510,11 @@ class Session:
                 self.listed.update(r[0] for r in rows if len(r) > 2)
                 self.csv_seen[i] = len(rows)
             keep_from = self._keep_from()
-            while self.segments and self.segments[0][2] < keep_from:
-                self.segments.pop(0)[0].unlink(missing_ok=True)
+            if self.settings.get("live_review"):
+                self._trim_reviewed(keep_from)
+            else:
+                while self.segments and self.segments[0][2] < keep_from:
+                    self.segments.pop(0)[0].unlink(missing_ok=True)
             if time.time() - self.swept > 60:
                 # A recording that is stopped in the middle of a piece leaves that piece behind with no line
                 # in ffmpeg's list: no clip is ever cut from it, and it would sit in the buffer for ever. Every
@@ -511,6 +527,20 @@ class Session:
                             p.unlink(missing_ok=True)
                     except OSError:          # already gone: a finished recording clears the buffer
                         pass
+
+    def _trim_reviewed(self, keep_from):
+        """Trim the buffer while the buffered review is on: a piece it is still reading is left for later.
+        Called under the lock."""
+        old = 0
+        while old < len(self.segments) and self.segments[old][2] < keep_from:
+            old += 1
+        stuck = []
+        for piece in self.segments[:old]:
+            try:
+                piece[0].unlink(missing_ok=True)
+            except OSError:      # Windows: still being read. It stays listed and goes on a later pass.
+                stuck.append(piece)
+        self.segments[:old] = stuck
 
     GAP_MAX = 120             # a jump on the stream's own clock bigger than this is the clock jumping, not pieces lost
 
@@ -547,7 +577,20 @@ class Session:
         # on 16 Nov clips waited longer than the 20-minute buffer and lost their footage. The margin covers the
         # drift between the transcript's clock and the video's (a few seconds an hour).
         waiting = [c["start"] - PAD - 30 for c in list(self.job.get("clips", [])) if c.get("status") == "queued" and not c.get("src")]
+        if self.settings.get("live_review"):
+            # Footage not reviewed yet is kept, even when reviews run late. Only up to a limit, so an AI that
+            # stays down can't fill the disk.
+            batch = self._batch()
+            unreviewed = self.review_end - self._overlap() - self.clock_fix - 30
+            keep_from = min(keep_from, max(unreviewed, self.seg_clock - self.settings["buffer_min"] * 60 - 2 * batch))
         return min([keep_from] + waiting)
+
+    def _overlap(self) -> int:
+        """Long enough that a moment lying across two batches is whole in the second one."""
+        return max(REVIEW_OVERLAP, int(self.settings.get("max_len", 60)))
+
+    def _batch(self) -> int:
+        return int(self.settings.get("live_review_min", 10)) * 60
 
     # ---------------------------------------------------------------- chat (Twitch only)
     def _chat(self, channel):
@@ -717,6 +760,10 @@ class Session:
     def _ai_check(self, window=None, why=None):
         """Judge 1 reads only the words. If it finds a moment, judge 2 reads only the loudness and chat activity
         for the same stretch, without seeing the words. A clip is made when both say yes (or as set in Setup)."""
+        if self.settings.get("live_review"):
+            if window and why == "review":      # anything else was asked before the review was turned on
+                self._review_check(*window)
+            return
         st = self.settings
         every = int(st.get("ai_every_min", 1)) or 1
         if window:                    # just the stretch around a jump, or around someone saying "clip"
@@ -797,6 +844,129 @@ class Session:
             if added >= (1 if every <= 2 else 2):
                 break
 
+    def _review_step(self, busy=False):
+        """Buffered quality review: wait for a whole batch of stream, then have it looked at. `busy`: speech was
+        written just now, so there may be more to come."""
+        self.spike = self.said = None           # loudness, chat and "clip it" start no clips in this mode
+        if self.user_stopped or self.ai_busy or (not self.ended and time.time() < self.review_after):
+            return
+        end = self.review_end + self._batch()
+        if self.t_done < end:
+            # the last batch waits until all of the stream's speech has been written
+            if not self.ended or busy or len(self.pending) >= SR * 2 or not self._review_left():
+                return
+            end = self.t_done
+        elif not self.ended and self.seg_clock < end - self.clock_fix and self.t_done - end < 120:
+            return                              # the picture runs a little behind the sound: wait for it
+        self._ask_ai((max(0.0, self.review_end - self._overlap()), end), "review")
+
+    def _review_left(self) -> bool:
+        """Whether a buffered review still has enough unreviewed stream for one more batch."""
+        return bool(self.settings.get("live_review")) and self.t_done - self.review_end >= self.settings["min_len"]
+
+    def _review_done(self, end):
+        self.review_end = max(self.review_end, end)
+        self.review_tries, self.review_after, self.review_pick = 0, 0.0, None
+        self.review_pics = {}
+
+    def _review_dropped(self, gen) -> bool:
+        """Stop was pressed, or the review was turned off, since this check began: it goes no further."""
+        return self.user_stopped or not self.settings.get("live_review") or gen != self.review_gen
+
+    def _review_check(self, start, end):
+        """Look over one batch (pictures and words), then look closely at the one moment picked. A clip is made
+        only when both looks approve it. Nothing else makes one: no loudness fallback and no forced clip."""
+        st, gen = dict(self.settings), self.review_gen
+        if self._review_dropped(gen):
+            return
+        verdict = {"t": round(end), "transcript": None, "reaction": None, "trigger": "Buffered review"}
+        self.last_check = end
+        recent = [c for c in self.job["clips"] if c.get("reviewed") and c.get("status") not in ("dropped", "error", "cancelled")
+                  and time.time() - c.get("made_at", 0) < 3600]
+        if len(recent) >= st["live_per_hour"]:
+            self.skipped += 1
+            self._review_done(end)
+            return self._verdict(verdict, f"Skipped: {st['live_per_hour']} clips this hour already")
+
+        def usable(s, e):       # not clipped or turned down already, and not too close to another clip
+            return not brain._overlaps(s, e, self.job["clips"] + self.review_no) and not any(
+                abs(s - k["start"]) < st["min_gap_min"] * 60 for k in self.job["clips"])
+
+        usage.set_context(self.job["creator"], self.job["title"] or "Live stream")
+        title, up = self.job["title"], self.job["uploader"]
+        focus = (st.get("live_review_focus"), st.get("focus"))
+        timeout = config.LIVE_AI_TIMEOUT * 2      # many pictures take longer to read than words
+        said = None
+
+        def pictures_of(a, b, step, need=0.6):
+            if (a, b, step) not in self.review_pics:
+                self.review_pics[(a, b, step)] = review.sheets(segs, a, b, step, shift, need=need)
+            return self.review_pics[(a, b, step)]
+
+        try:
+            if not config.ai_ready():             # said before any pictures are made for nothing
+                raise RuntimeError("The AI is not set up on this server.")
+            game = self._game()
+            with self.lock:
+                segs, shift = list(self.segments), self.clock_fix
+                words = [dict(w) for w in self.words if start <= w["s"] <= end]
+            if segs and not self.review_pics:
+                start = max(start, segs[0][1] + shift)      # footage from before this can't be looked at any more
+            # a moment already picked whose close check failed is not looked for again: that look is paid for
+            clip = self.review_pick[1] if self.review_pick and self.review_pick[0] == end else None
+            if clip is None:
+                if end - start < st["min_len"]:
+                    self.skipped += 1
+                    self._review_done(end)
+                    return self._verdict(verdict, "Skipped: that part is no longer in the buffer")
+                pictures = pictures_of(start, end, REVIEW_STEP)
+                if self._review_dropped(gen):
+                    return
+                clip, tok = brain.review_buffer(words, start, end, pictures, title, up, st["min_len"], st["max_len"],
+                                                st["min_score"], game, focus, timeout,
+                                                taken=self.job["clips"] + self.review_no, usable=usable)
+                self.checks += 1
+                self.tokens += tok
+                if clip:
+                    self.review_pick = (end, clip)
+            if clip and usable(clip["start"], clip["end"]):
+                verdict["transcript"] = clip["score"]
+                close = pictures_of(clip["start"], clip["end"], CHECK_STEP, need=0.9)
+                if self._review_dropped(gen):
+                    return
+                said, tok = brain.check_buffer_clip(words, clip, close, title, up, st["min_score"], game, focus, timeout)
+                self.checks += 1
+                self.tokens += tok
+        except Exception as e:  # noqa: BLE001 - a review that fails makes no clip
+            if self._review_dropped(gen):
+                return
+            # an AI on this machine that is busy with other streams is no fault of this batch: it waits its turn
+            if not isinstance(e, ai.Busy) or self.ended:
+                self.job["ai"]["last_error"] = str(e)[-200:]
+                self.review_tries += 1
+            if self.review_tries >= REVIEW_TRIES or (self.ended and not isinstance(e, ai.Busy)):
+                self._review_done(end)
+                return self._verdict(verdict, "Review failed, no clip: " + str(e)[-80:])
+            self.review_after = time.time() + REVIEW_RETRY
+            return self._verdict(verdict, "Review waiting, trying again: " + str(e)[-80:])
+        if self._review_dropped(gen):
+            return
+        self.job["ai"].pop("last_error", None)
+        if said is None:
+            self.skipped += 1
+            result = "Skipped: no strong new moment in this batch"
+        elif not said["approved"]:
+            self.rejected += 1
+            self.review_no = (self.review_no + [{"start": clip["start"], "end": clip["end"]}])[-20:]
+            result = "Close check said no: " + said["reason"]
+        else:
+            clip = dict(clip, score=min(clip["score"], said["score"]), reviewed=True,
+                        reason=f"{clip['reason']} (Passed both picture reviews.)")
+            self._add_clip(clip)          # first: a waiting clip holds its own footage
+            result = "Clipped: both picture reviews agreed"
+        self._review_done(end)            # only then is the batch's footage let go
+        self._verdict(verdict, result)
+
     def _verdict(self, v, result):
         self.verdicts.append(dict(v, result=result))
         del self.verdicts[:-6]
@@ -807,7 +977,9 @@ class Session:
     def _triggers(self, new_words):
         """Built in: when someone says "clip" ("clip it", "clip that"), the AI looks at that moment as soon as its
         transcript is ready; people say it right after something worth clipping. Then the creator's own trigger
-        phrases from Setup, which clip straight away with no AI check."""
+        phrases from Setup, which clip straight away with no AI check. Neither applies in buffered review mode."""
+        if self.settings.get("live_review"):
+            return
         for w in new_words or []:
             if self.CLIP_WORDS.search(re.sub(r"[^a-z' ]", "", w["w"].lower())) and w["s"] - self.last_said > self.SAID_GAP \
                     and not self.said:
@@ -1001,6 +1173,7 @@ class Session:
         with self.lock:
             self.job["live_state"] = {"part": self.part, "part_starts": {str(k): list(v) for k, v in self.part_starts.items()},
                                       "t_done": self.t_done, "pending_base": self.pending_base, "n": self.n,
+                                      "review_end": self.review_end,
                                       "last_check": self.last_check, "started_at": self.started_at, "checks": self.checks,
                                       "rejected": self.rejected, "tokens": self.tokens, "skipped": self.skipped,
                                       "afiles": [list(a) for a in self.afiles], "db_n": len(self.db), "fixed": dict(self.fixed),
@@ -1020,6 +1193,7 @@ class Session:
                       "checks": self.checks, "skipped": self.skipped, "tokens": self.tokens, "words": len(self.words),
                       "rejected": self.rejected, "verdicts": list(reversed(self.verdicts)),
                       "every_min": int(self.settings.get("ai_every_min", 1)) or 1,
+                      "review_min": self._batch() // 60 if self.settings.get("live_review") else 0,
                       "auto": None,
                       "pending_clips": len(self.manual)})
             base = self.job["live_state"]["pending_base"]
@@ -1049,9 +1223,16 @@ class Session:
                 # stream suddenly gets louder or chat busier, or when someone says "clip".
                 every = int(self.settings.get("ai_every_min", 1)) or 1
                 self._watch_spikes()
+                reviewing = self.settings.get("live_review")
+                if not reviewing:
+                    self.review_end = self.t_done      # turned on mid-stream, the first batch starts from there
+                    self.review_pick, self.review_tries, self.review_pics = None, 0, {}
+                    self.review_gen += 1
                 sp, said = self.spike, self.said
                 if self.user_stopped:
                     pass
+                elif reviewing:
+                    self._review_step(busy)
                 elif said and (self.t_done >= said["t"] + self.SAID_AFTER or (self.ended and not busy)):
                     self.said = None
                     self._ask_ai((said["t"] - self.SAID_BEFORE, said["t"] + self.SAID_AFTER), said["why"])
@@ -1070,7 +1251,7 @@ class Session:
             # well as at the end of a stream, so both wait for it. Stopping is still instant on the page:
             # stop() has already written the status.
             if ((self.user_stopped and not self.manual and not self.ai_busy)
-                    or (self.ended and not busy and not self.ai_busy
+                    or (self.ended and not busy and not self.ai_busy and not self._review_left()
                         and len(self.pending) < SR * 2 and not self.manual)):
                 break
             if not busy:
@@ -1113,7 +1294,10 @@ def _clip_span(clip, src_offset, src_end):
     `src_end`. A second of give is allowed at the edges, because the picture stops between two frames."""
     if clip["end"] > src_end + 1:
         return None
-    return max(clip["start"], src_offset), min(clip["end"], src_end)
+    start, end = max(clip["start"], src_offset), min(clip["end"], src_end)
+    if end <= start:
+        return None
+    return start, end
 
 
 def _pieces_on_disk(s):
@@ -1216,7 +1400,7 @@ def _rebuild(job, cap):
         return None
     s = Session(job, creators.get(job["creator"]) or dict(creators.DEFAULTS))
     s.cap = cap
-    for k in ("last_check", "started_at", "checks", "rejected", "tokens", "skipped"):
+    for k in ("review_end", "last_check", "started_at", "checks", "rejected", "tokens", "skipped"):
         if k in st:
             setattr(s, k, st[k])
     s.n = max(int(st.get("n") or 0), len(job.get("clips", [])))

@@ -53,6 +53,12 @@ PROVIDERS = {
 ALIASES = {"google": "gemini", "grok": "xai", "claude": "anthropic", "local": "ollama"}
 NO_KEY = {"ollama", "lmstudio", "custom"}       # a model running on your own machine needs no key
 
+# How much a model may say about one picture. The answer itself is one short line ("CAM x=..% y=..%"), so
+# the room here is for a model that thinks before it answers: a thinking model can spend a few hundred
+# tokens working out what it is looking at, and a limit set just above the visible answer cuts the answer
+# off entirely, leaving no text at all for the caller to read.
+SEE_TOKENS = 3000
+
 # ---------------------------------------------------------------- the settings in use
 _lock = threading.Lock()
 _saved = {"at": None, "data": {}}
@@ -318,6 +324,17 @@ class Unreadable(AIError):
 problem = {"text": "", "at": 0.0}       # why the AI last failed, for the dashboard; cleared when it answers again
 
 
+class Busy(RuntimeError):
+    """The AI on this machine was answering other live streams the whole time this one waited. Not a fault: that
+    check is skipped, so it does not raise the warning on the dashboard."""
+
+
+# Ollama answers only as many questions at once as it has slots. Sending more just makes them wait inside Ollama
+# until the live timeout cuts them off, and each of those looked like "couldn't reach Ollama". So a live question
+# waits for a slot here, and one that cannot get a slot in time is skipped instead of failing.
+_local_gate = threading.BoundedSemaphore(config.LOCAL_AI_SLOTS)
+
+
 def is_busy(e) -> bool:
     """The service itself is overloaded or down for the moment (HTTP 5xx): the key and the setup are fine."""
     return bool(re.search(r"\bHTTP 5\d\d\b", str(e)))
@@ -325,9 +342,15 @@ def is_busy(e) -> bool:
 
 def explain(e, about: str = "") -> str:
     """What went wrong with an AI call, in words the owner can act on."""
+    if isinstance(e, Busy):
+        return ""
     text, low = str(e), str(e).lower()
     who = ALIASES.get(about, about) if about else provider()      # the service being asked about
     service = PROVIDERS.get(who, ("The AI service",))[0]
+    if who == "ollama" and isinstance(e, httpx.ReadTimeout):
+        # Ollama was reached and started answering: it is running, just too slow for the work given to it
+        return ("Ollama is running but answers too slowly for this many recordings at once. Record fewer streams, "
+                "pick a smaller model on the AI page, or allow a longer wait (PEAKCUT_LIVE_AI_TIMEOUT).")
     name = (models() or ["?"])[0]
     m = re.match(r"HTTP (\d{3})\b", text)
     status = m.group(1) if m else ""
@@ -335,7 +358,10 @@ def explain(e, about: str = "") -> str:
         return f"{service} is very busy right now. Try again in a minute, or pick another model."
     if status in ("401", "403") or "api key" in low or "api_key" in low or "unauthorized" in low or "permission" in low:
         return f"{service} refused the key. Paste a working key on the AI page."
-    if "no longer available" in low or "deprecated" in low or "retired" in low or "discontinued" in low:
+    # A complaint about one request setting ("`temperature` is deprecated for this model") is not a retired model.
+    refused_setting = bool(re.search(r"\b(temperature|top_p|top_k|max_tokens|stop_sequences|response_format|tool_choice|"
+                                     r"frequency_penalty|presence_penalty|thinking)\b", low))
+    if not refused_setting and ("no longer available" in low or "deprecated" in low or "retired" in low or "discontinued" in low):
         return f"{service} has retired \"{name}\" (or it isn't available to new keys). Open the AI page, press Find models and pick a newer model."
     # Only a 404 that is about a model says the model is unknown. A 400 like "API key not found" or a stray
     # "404" inside some other message must not be reported as an unknown model.
@@ -545,6 +571,16 @@ def word_times(audio: tuple, lang: str = "", timeout: float = 180):
     return found, sent, wrote
 
 
+def _gemini_text(data):
+    """The text in a Gemini answer, or "" when the model answered without any: a safety block, or an
+    answer cut off before it began, leaves no candidates, no content, or no parts."""
+    cands = data.get("candidates") or []
+    if not cands:
+        return ""
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    return "".join(p.get("text", "") for p in parts)
+
+
 def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, int, int]:
     """Ask one model about one picture: (the answer as text, tokens in, tokens out).
 
@@ -565,12 +601,12 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
         if r.status_code != 200:
             _fail(r, model)
         data = r.json()
-        text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
+        text = _gemini_text(data)
         u = data.get("usageMetadata", {})
         sent = int(u.get("promptTokenCount") or 0)
         return text, sent, max(0, int(u.get("totalTokenCount") or 0) - sent)
     if how == "anthropic":
-        body = {"model": model, "max_tokens": 300, "messages": [{"role": "user", "content": [
+        body = {"model": model, "max_tokens": SEE_TOKENS, "messages": [{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
             {"type": "text", "text": prompt}]}]}
         r = httpx.post(f"{base_url()}/messages", json=body, timeout=timeout or 120,
@@ -589,7 +625,8 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
     if r.status_code != 200:
         _fail(r, model)
     data = _openai_body(r)
-    text = (data["choices"][0]["message"].get("content") or "")
+    choices = data.get("choices") or []
+    text = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
     u = data.get("usage") or {}
     return text, int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
 
@@ -696,24 +733,70 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None):
     body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": False}
     # Most services accept these two extras; a few models refuse one of them, so they are dropped on a refusal.
     extras = [{"temperature": temperature, "response_format": {"type": "json_object"}}, {"response_format": {"type": "json_object"}}, {}]
+    if provider() in LOCAL_THINKERS:
+        # A model on this machine that "thinks" first (Qwen 3, DeepSeek R1...) can spend its whole answer allowance
+        # thinking and send back nothing. Thinking is switched off and the answer gets plenty of room; a server that
+        # refuses these settings is simply asked again without them.
+        room = {"max_tokens": LOCAL_ANSWER_TOKENS, "reasoning_effort": "none", "think": False}
+        extras = [{**room, **e} for e in extras[:2]] + extras
     r = None
-    for extra in extras:
-        r = httpx.post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers, timeout=timeout or 180)
-        if r.status_code not in (400, 422):
-            break
+    budget = timeout or 180
+    # Only a live call (one that passes its own short timeout) waits for a slot on Ollama; an ordinary video never does.
+    gated = provider() == "ollama" and timeout is not None
+    if gated:
+        import time
+        # A question may wait for a slot only as long as still leaves the answer its usual time. Starting one with
+        # less just gets it cut off half-way, and the half-answer slows every other stream while it runs.
+        reserve = min(budget, config.LOCAL_AI_ANSWER_SECS)
+        began = time.monotonic()
+        if not _local_gate.acquire(timeout=max(budget - reserve, 0.01)):
+            raise Busy("The AI on this machine was busy with other streams, so this check was skipped.")
+        budget = max(budget - (time.monotonic() - began), reserve)
+    try:
+        for extra in extras:
+            r = httpx.post(f"{base_url()}/chat/completions", json={**body, **extra}, headers=headers, timeout=budget)
+            if r.status_code not in (400, 422):
+                break
+    finally:
+        if gated:
+            _local_gate.release()
     if r.status_code != 200:
         _fail(r, model)
     data = _openai_body(r)
     u = data.get("usage") or {}
-    return _parse(data["choices"][0]["message"].get("content")), int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
+    sent, wrote = int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
+    first = (data.get("choices") or [{}])[0]
+    text = _without_thinking((first.get("message") or {}).get("content"))
+    if not text:
+        if first.get("finish_reason") == "length":
+            raise Unreadable("The model ran out of room before it answered (it may be a model that thinks first). "
+                             "Choose a model that doesn't, such as qwen2.5 or llama3.1, on the AI page.", sent, wrote)
+        raise Unreadable("The model sent back an empty answer.", sent, wrote)
+    return _parse(text), sent, wrote
+
+
+LOCAL_THINKERS = {"ollama", "lmstudio"}
+LOCAL_ANSWER_TOKENS = 8192
+
+
+def _without_thinking(text) -> str:
+    """The answer without a model's written-out thinking (<think>...</think>), which some local models put first."""
+    text = re.sub(r"(?is)<think>.*?</think>", "", str(text or ""))
+    return re.sub(r"(?is)^.*</think>", "", text).strip()
 
 
 def _anthropic(model, prompt, schema, timeout=None, temperature=0.4, images=None):
     content = [{"type": "image", "source": {"type": "base64", "media_type": typ, "data": base64.b64encode(raw).decode()}}
                for raw, typ in (images or [])] + [{"type": "text", "text": _wrapped(prompt, schema)}]
-    body = {"model": model, "max_tokens": 8192, "temperature": temperature, "messages": [{"role": "user", "content": content}]}
-    r = httpx.post(f"{base_url()}/messages", json=body, timeout=timeout or 180,
-                   headers={"x-api-key": key(), "anthropic-version": "2023-06-01"})
+    body = {"model": model, "max_tokens": 8192, "messages": [{"role": "user", "content": content}]}
+    # Some models refuse temperature ("deprecated for this model"), so it is dropped on a refusal and asked again,
+    # exactly as _openai does.
+    r = None
+    for extra in ({"temperature": temperature}, {}):
+        r = httpx.post(f"{base_url()}/messages", json={**body, **extra}, timeout=timeout or 180,
+                       headers={"x-api-key": key(), "anthropic-version": "2023-06-01"})
+        if r.status_code not in (400, 422):
+            break
     if r.status_code != 200:
         _fail(r, model)
     data = r.json()

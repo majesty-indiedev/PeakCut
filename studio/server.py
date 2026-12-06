@@ -23,7 +23,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from . import admin as admins
-from . import campaigns, discover
+from . import campaigns, discover, rising
 from . import account, load, shortcut, updates
 from . import (accounts, ai, alerts, auth, brain, config, creators, ctx, db, jobs, live, media, posting,
                profiles, render, safe, templates, transcribe, usage)
@@ -1628,6 +1628,18 @@ def discover_search(q: str = ""):
         raise
     except Exception:  # noqa: BLE001
         raise HTTPException(503, "Search isn't working just now. Try again in a minute.")
+
+
+@app.get("/api/rising")
+def rising_now():
+    """Your streamers' newest YouTube videos, the ones gaining views fastest first (studio/rising.py)."""
+    _throttle("rise:" + ctx.uid(), 30, 60)
+    done = {m.group(1) for j in jobs.list_jobs() if j.get("clips")
+            for m in [re.search(r"[?&]v=([\w-]{11})", str((j.get("source") or {}).get("url") or ""))] if m}
+    try:
+        return rising.mine(done)
+    except Exception:  # noqa: BLE001
+        raise HTTPException(503, "Couldn't reach YouTube just now. Try again in a minute.")
 
 
 @app.get("/api/campaigns")

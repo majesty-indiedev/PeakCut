@@ -134,7 +134,7 @@ def _gql(query: str, variables: dict) -> dict:
 
 SIZES = (160, 640)          # widths a picture is shrunk to: a logo, a cover
 # picture servers this server will pass pictures on from: the streaming platforms, and Content Rewards' campaign art
-IMG_HOSTS = profiles.PIC_HOSTS + ("crusercontent.com",)
+IMG_HOSTS = profiles.PIC_HOSTS + ("crusercontent.com", "i.ytimg.com")   # i.ytimg.com: video thumbnails (Rising now)
 
 
 def pic(url: str, w: int = 160) -> str:

@@ -964,6 +964,9 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
 .lc-foot{display:flex;flex-direction:column;gap:10px;padding:11px 12px 12px}
 .lc-title{font-size:13px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px}
+/* Rising now: a streamer's new video gaining views faster than their usual */
+.sc-rise{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px 0 6px;border-radius:5px;background:var(--brand-ink);color:#fff;font-size:11.5px;font-weight:800}
+.sc-rise svg{width:12px;height:12px}
 
 /* a famous streamer, offline: a short cover, their logo, one button */
 .fc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
@@ -2616,8 +2619,11 @@ function drawStream() {
   if (pl.dataset.src !== src) {           // only swap the player when the stream changes, never on a refresh
     pl.dataset.src = src;
     const ipHost = /^[\d.]+$|^\[/.test(location.hostname);
+    // Twitch refuses a page opened by a number but accepts "localhost", which is the same machine. The page is not
+    // moved there by itself (sign-in belongs to one address), so this machine's own numbers get a link to it.
+    const here = /^(127\.\d+\.\d+\.\d+|\[::1\])$/.test(location.hostname) && Object.assign(new URL(location.href), {hostname: "localhost"}).href;
     pl.innerHTML = k === "twitch" && ipHost
-      ? `<div class="noembed">${platLogo(k)}<b>Twitch only plays inside sites with a web address</b><span>It will play here once PeakCut is on its domain, or open PeakCut at localhost instead of ${esc(location.hostname)}.</span><a class="btn sm" href="${esc(p.channel)}" target="_blank" rel="noopener">Watch on Twitch ${ic("upright")}</a></div>`
+      ? `<div class="noembed">${platLogo(k)}<b>Twitch only plays inside sites with a web address</b><span>It will play here once PeakCut is on its domain, or open PeakCut by its name (for example localhost) instead of the number ${esc(location.hostname)}.</span>${here ? `<a class="btn sm" href="${esc(here)}">Open at localhost</a>` : ""}<a class="btn sm" href="${esc(p.channel)}" target="_blank" rel="noopener">Watch on Twitch ${ic("upright")}</a></div>`
       : src ? `<iframe src="${src}" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen title="${PLAT[k].name} live stream"></iframe>` : "";
     watchLive(pl.querySelector("iframe"));
   }
@@ -3462,6 +3468,36 @@ function drawCampaigns() {
   put(box, rows.length ? `<div class="cp-grid">${rows.map(r => cpCard(r)).join("")}</div>` : `<div class="dz-empty">No campaign matches that search.</div>`);
 }
 // Home: the four most popular campaigns, under the live streams
+/* ---------------------------------------------------------------- Rising now
+   Your streamers' newest YouTube videos, the ones gaining views fastest first (studio/rising.py), each one click
+   away from being clipped with that streamer's own settings. */
+const riseOn = () => S.creators.some(c => c.channels?.youtube);
+async function loadRising() {
+  if (!riseOn()) return drawRising();
+  if (S.rise && !S.rise.err && Date.now() - (S.riseAt || 0) < 300000) return drawRising();
+  drawRising();
+  try { S.rise = await api("/api/rising"); S.riseAt = Date.now(); } catch (e) { S.rise = {err: e.message}; }
+  drawRising();
+}
+function riseCard(v) {
+  const btn = v.clipped ? `<button class="btn on" data-act="go" data-v="c:${esc(v.creator)}" data-t="clips">${ic("check")}Clipped · see clips</button>`
+    : v.started ? `<button class="btn on" data-act="go" data-v="c:${esc(v.creator)}" data-t="clips">${ic("check")}Clipping · see progress</button>`
+    : `<button class="btn primary" data-act="riseclip" data-u="${esc(v.url)}" data-c="${esc(v.creator)}">${ic("scissors")}Clip this</button>`;
+  return `<article class="lc">
+    <a class="lc-media" href="${esc(v.url)}" target="_blank" rel="noopener" title="Open on YouTube">${v.thumb ? `<img src="${esc(v.thumb)}" alt="" loading="lazy">` : `<span class="sc-none"></span>`}
+      <span class="lc-tl">${v.rising ? `<span class="sc-rise">${ic("bolt")}${v.pace}× usual</span>` : ""}<span class="sc-vw">${fmtK(v.views)} views</span></span>
+      <div class="lc-over"><div><b title="${esc(v.name)}">${esc(v.name)}</b><span>${fmtK(Math.round(v.per_hour))} views an hour · ${ago(v.published)}</span></div></div></a>
+    <div class="lc-foot"><span class="lc-title" title="${esc(v.title)}">${esc(v.title)}</span>${btn}</div></article>`;
+}
+function drawRising() {
+  const box = $("#homeRise"); if (!box) return;
+  if (!riseOn()) return put(box, "");
+  const r = S.rise, vs = Array.isArray(r?.videos) ? r.videos.slice(0, 8) : [];
+  put(box, `<section class="hl"><div class="dz-head"><div><h3>Rising now</h3><p>Your streamers' newest videos, fastest-growing first.</p></div></div>
+    ${!r ? dzSk(4, "lc-grid") : r.err ? `<div class="dz-empty">${esc(r.err)}</div>`
+      : !vs.length ? `<div class="dz-empty">No new videos from your streamers in the last two weeks.</div>` : `<div class="lc-grid">${vs.map(riseCard).join("")}</div>`}
+    ${r?.failed?.length ? `<p class="sub" style="margin-top:8px">Couldn't read ${esc(r.failed.join(", "))} from YouTube just now.</p>` : ""}</section>`);
+}
 function drawHomeCamps() {
   const box = $("#homeCamps"); if (!box) return;
   const rows = S.cp.rows;
@@ -3539,7 +3575,7 @@ function go(v, tab, fromHistory) {
   if (window._gaStop) { window._gaStop(); window._gaStop = null; }
   $("#heroSlot").innerHTML = v === "overview" ? `<section class="hero"><div class="ga-bg" id="appAscii" aria-hidden="true"></div>${updCard()}<h2>What do you want to clip today?</h2>
       <p>Paste a link or drop in videos. You get captioned shorts back.</p><div id="add"></div></section>` : "";
-  if (v === "overview") { view.innerHTML = `<div id="homeLive"></div><div id="homeCamps"></div><div id="ov"></div>`; drawHomeLive(); loadHomeLive(); drawHomeCamps(); if (!S.cp.rows || Date.now() - (S.cp.at || 0) > 600000) loadCampaigns(); }
+  if (v === "overview") { view.innerHTML = `<div id="homeRise"></div><div id="homeLive"></div><div id="homeCamps"></div><div id="ov"></div>`; loadRising(); drawHomeLive(); loadHomeLive(); drawHomeCamps(); if (!S.cp.rows || Date.now() - (S.cp.at || 0) > 600000) loadCampaigns(); }
   else if (v === "library") view.innerHTML = `<div id="add"></div><div id="jobs"></div>`;
   else if (v === "settings") view.innerHTML = `<div id="sform"></div>`;
   else if (v === "usage") { view.innerHTML = `<div id="aikey"></div><div id="usage"></div>`; drawAiKey(); loadUsage(); }
@@ -4089,7 +4125,7 @@ const liveOf = j => j.live || {elapsed:0, lines:[], level:[], chat:null, checks:
 // What makes the card's frame change: anything else (numbers, bars, lines) changes in place, see liveFill.
 function liveShell(j) {
   const L = liveOf(j), ce = campOf(j);
-  return [j.id, j.title, j.source.name, j.uploader, j.stage, j.error, ce ? ce.key + ce.color + ce.name : "", L.every_min, L.every_min === 0 ? [!!L.auto?.warming, !!L.auto?.waiting, L.auto?.spikes] : "",
+  return [j.id, j.title, j.source.name, j.uploader, j.stage, j.error, ce ? ce.key + ce.color + ce.name : "", L.every_min, L.review_min, L.every_min === 0 ? [!!L.auto?.warming, !!L.auto?.waiting, L.auto?.spikes] : "",
     !!L.chat, !!L.pending_clips].join("|");
 }
 function liveRender(top, j) {
@@ -4110,7 +4146,7 @@ function liveFill(top, j) {
   set("pend", L.pending_clips || 0);
   sparkFill(top.querySelector('[data-l="level"]'), L.level, -55, -8);
   if (L.chat) sparkFill(top.querySelector('[data-l="chat"]'), L.chat, 0, Math.max(4, ...L.chat));
-  put(top.querySelector('[data-l="verdicts"]'), (L.verdicts || []).length ? L.verdicts.slice(0, 4).map(v => `<div>${fmt(v.t)} · ${v.transcript != null ? "words " + v.transcript : ""}${v.reaction != null ? " · reaction " + v.reaction : ""} · <span class="sub">${esc(v.result)}</span></div>`).join("") : "<div class='sub'>First check soon…</div>");
+  put(top.querySelector('[data-l="verdicts"]'), (L.verdicts || []).length ? L.verdicts.slice(0, 4).map(v => `<div>${fmt(v.t)} · ${v.transcript != null ? (v.trigger === "Buffered review" ? "score " : "words ") + v.transcript : ""}${v.reaction != null ? " · reaction " + v.reaction : ""} · <span class="sub">${esc(v.result)}</span></div>`).join("") : `<div class='sub'>${L.review_min ? `First review after ${L.review_min} minutes of stream.` : "First check soon…"}</div>`);
   put(top.querySelector('[data-l="said"]'), (L.lines || []).length ? L.lines.map(x => `<div>${esc(x)}</div>`).join("") : "<div>Listening…</div>");
 }
 function liveHtml(j) {
@@ -4122,7 +4158,7 @@ function liveHtml(j) {
         <button class="btn" data-act="clipnow" data-j="${j.id}" data-s="60">Last 60s</button>
         <button class="btn danger" data-act="stoplive" data-j="${j.id}">${ic("stop")}Stop</button></div></div>
     <div class="stats"><div class="stat"><b data-l="el" data-lel="${esc(j.id)}">${fmt(L.elapsed)}</b><span>Recorded</span></div><div class="stat"><b data-l="buf"></b><span>Kept in buffer</span></div>
-      <div class="stat">${everyPick(j.creator, L.every_min ?? 1)}<span>${L.every_min === 0 ? (L.auto?.warming ? "AI checks: learning the stream" : L.auto?.waiting ? "AI checks: jump spotted, checking soon" : `AI checks on jumps · ${L.auto?.spikes || 0} so far`) : "AI checks every"}</span></div>
+      <div class="stat">${L.review_min ? `<b>${L.review_min} min</b>` : everyPick(j.creator, L.every_min ?? 1)}<span>${L.review_min ? "Quality review every" : L.every_min === 0 ? (L.auto?.warming ? "AI checks: learning the stream" : L.auto?.waiting ? "AI checks: jump spotted, checking soon" : `AI checks on jumps · ${L.auto?.spikes || 0} so far`) : "AI checks every"}</span></div>
       <div class="stat"><b data-l="calls"></b><span data-l="callsub">AI calls</span></div><div class="stat"><b data-l="clips"></b><span>Clips so far</span></div>
       ${L.pending_clips ? `<div class="stat"><b data-l="pend"></b><span>Hand clip being prepared</span></div>` : ""}</div>
     <div class="meters">
@@ -4329,6 +4365,9 @@ function drawCreatorForm() {
         <label class="f">Make sure there's a live clip at least every<select data-k="must_clip_min">${opts({0:"Off", 15:"15 minutes", 30:"30 minutes", 60:"1 hour", 120:"2 hours"}, c.must_clip_min)}</select></label>
         <label class="f">Minimum gap between live clips (minutes)<input data-k="min_gap_min" type="number" min="0" max="60" value="${c.min_gap_min}"></label>
         <label class="f span">Always clip the last 30 seconds when someone says<input data-k="trigger_words" value="${esc(c.trigger_words)}" placeholder="clip that, clip it"><small class="sub" style="font-weight:400">Separate phrases with commas. Matched on the transcript, so it needs no AI call.</small></label>
+        <label class="sw span"><input type="checkbox" data-k="live_review" ${c.live_review ? "checked" : ""}><span>Buffered quality review<small>Waits for a whole batch of the stream, looks at its pictures and words, and clips only a moment that passes two checks. At most one clip a batch, often none. While this is on, the checks on jumps, "clip it", your phrases and the forced clip are off; the Clip buttons still work. Needs an AI model that can look at pictures. Pictures of the stream are sent to your AI service.</small></span></label>
+        <label class="f">Review every<select data-k="live_review_min">${opts({10:"10 minutes", 11:"11 minutes", 12:"12 minutes", 13:"13 minutes", 14:"14 minutes", 15:"15 minutes"}, c.live_review_min || 10)}</select></label>
+        <label class="f">What the review should look for<input data-k="live_review_focus" maxlength="300" value="${esc(c.live_review_focus || "")}" placeholder="Left empty, any strong moment"></label>
       </div></div>
     <div class="card"><h2>Streamer cam</h2><div id="camcard">${camCard(c)}</div></div>
     <div class="card"><h2>Clips</h2>
@@ -6215,7 +6254,7 @@ async function tick() {
     });
     if (got.ai) S.status.ai = got.ai;
     if (got.unread != null) { const more = got.unread > (S.status.unread || 0); S.status.unread = got.unread; if (more) checkNew(); }
-    if (S.view === "overview") { S.overview = await api("/api/overview"); S.ovAt = Date.now(); }
+    if (S.view === "overview") { S.overview = await api("/api/overview"); S.ovAt = Date.now(); loadRising(); }
     if (creatorId() && !creator()) return go("overview");
     render();
   } catch {}
@@ -6578,6 +6617,15 @@ document.addEventListener("click", async e => {
       return;
     }
     if (a === "dzopen") return go("c:" + d.c);
+    if (a === "riseclip") {        // Rising now: clip that video with the streamer's own settings
+      b.disabled = true;
+      try {
+        const j = await send("/api/jobs", {url: d.u, creator: d.c});
+        if (j?.id && !jobOf(j.id)) S.jobs.unshift(j);
+        const v = S.rise?.videos?.find(x => x.url === d.u && x.creator === d.c); if (v) v.started = true;
+        drawRising(); toast("Clipping it now with this streamer's settings. Its clips show on their page.", "ok"); return tick();
+      } finally { b.disabled = false; }
+    }
     if (a === "gta") return gtaOpen();
     if (a === "gtago") return gtaGo(b, d.k);
     if (a === "gtaopen") { $("#formdlg").close(); return go("c:" + d.c, "clips"); }

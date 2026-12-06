@@ -38,7 +38,10 @@ def _read(src, start, dur, prefilter, aw, ah, fps, nice):
     import numpy as np
     from .media import NO_WINDOW
     cmd = [*nice, "ffmpeg", "-v", "error", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(src), "-an",
-           "-vf", f"{prefilter}fps={fps},scale={aw}:{ah}:flags=fast_bilinear", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+           # the first frame is put at zero before the frame rate is fixed, exactly as graph() does: a frame
+           # number here has to be the same frame number there
+           "-vf", f"{prefilter}setpts=PTS-STARTPTS,fps={fps},scale={aw}:{ah}:flags=fast_bilinear",
+           "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
     size = aw * ah * 3
     try:
@@ -281,12 +284,16 @@ def plan(src, start, end, src_w, src_h, prefilter="", nice=()) -> dict:
 
 def graph(p, prefilter="") -> str:
     """The ffmpeg filter that draws a plan: from [0:v] to [v0], ready for the captions. Each stretch is cut out of
-    the video by its frame numbers, laid out, and the stretches are joined again, so the sound stays in step."""
+    the video by its frame numbers, laid out, and the stretches are joined again, so the sound stays in step.
+
+    The first frame is put at zero before the frame rate is fixed, as in render._filter(): after a seek the
+    first frame still carries the timestamp it had in the file, and fps would fill the gap by repeating it,
+    which shifts every frame number the plan was built from."""
     fps, segs, n = p["fps"], p["segments"], len(p["segments"])
 
     def crop(b):
         return f"crop={b['w']}:{b['h']}:{b['x']}:{b['y']}"
-    out = [f"[0:v]{prefilter}fps={fps},format=yuv420p" + (f",split={n}" + "".join(f"[s{i}]" for i in range(n)) if n > 1 else "[s0]")]
+    out = [f"[0:v]{prefilter}setpts=PTS-STARTPTS,fps={fps},format=yuv420p" + (f",split={n}" + "".join(f"[s{i}]" for i in range(n)) if n > 1 else "[s0]")]
     for i, s in enumerate(segs):
         cut = f"[s{i}]trim=start_frame={s['a']}" + (f":end_frame={s['b']}" if i < n - 1 else "") + ",setpts=PTS-STARTPTS"
         if s["mode"] == "full":
