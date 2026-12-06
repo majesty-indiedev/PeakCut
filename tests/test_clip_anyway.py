@@ -33,6 +33,14 @@ forced, _ = brain.find_clips(WORDS, db_, 60.0, "Title", "Someone", 2, 15, 30, fo
 check("Clip anyway tells the AI it must return moments", "Do NOT return []" in prompts[-1] and "Never return []" in prompts[-1])
 check("if the AI still returns none, nothing is picked from the sound", forced, [])
 
+check("an empty forced answer gets one simpler retry", len(prompts), 3)
+answers = iter([([], "test-model", 10), ([{"start": 10, "end": 30, "score": 55}], "test-model", 12)])
+brain.ask_ai = lambda *a, **k: next(answers)
+recovered, info = brain.find_clips(WORDS, db_, 60.0, "Title", "Someone", 2, 15, 30, force=True)
+check("the simpler retry recovers clips", len(recovered), 1)
+check("both selection requests count toward usage", info["tokens"], 22)
+
+
 # ---- a person and a finished video with nothing clipped
 u, _ = auth._create("a@example.com", "a", password_hash="x")
 BASE = "https://clips.example.com"
@@ -88,6 +96,20 @@ check("the transcript was not written again", heard, [])
 check("the clips were made", [(c["start"], c["end"], c["status"]) for c in job["clips"]], [(10.0, 30.0, "done")])
 check("the video is done, with its clip", (job["status"], job["stage"]), ("done", "Done"))
 check("asking with force doesn't stick for later", job["options"].get("force"), None)
+
+# ---- an empty selection must not be called missing speech
+brain.find_clips = lambda *a, **k: ([], {"model": "test-model", "tokens": 5})
+for saved_words, expected in ((WORDS, "Done, but the AI selected no clips. Try a different model or adjust the clip options."),
+                              ([], "Done, but there was no speech to clip")):
+    with ctx.as_user(u.id):
+        empty = jobs.create({"type": "file", "path": "", "name": "empty.mp4"}, {"force": True}, enqueue=False)
+        empty["options"]["force"] = True
+        empty_dir = Path(empty["dir"])
+        empty_src = empty_dir / "source.mp4"; empty_src.write_bytes(b"x" * 1000)
+        (empty_dir / "words.json").write_text(json.dumps(saved_words), encoding="utf-8")
+        empty["source"]["path"] = str(empty_src)
+        jobs._run_job(empty)
+    check("empty clip result distinguishes speech from no speech: " + str(bool(saved_words)), empty["stage"], expected)
 
 # ---- when it isn't allowed
 r = cl.post(f"/api/jobs/{job['id']}/clip-anyway", headers=H)

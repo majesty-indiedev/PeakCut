@@ -12,7 +12,7 @@ import traceback
 import uuid
 from pathlib import Path
 
-from . import ai, brain, config, creators, ctx, facecam, fetch_model, games, hashtags, load, media, quality, render, roman, safe, templates, transcribe, usage
+from . import ai, brain, config, creators, ctx, facecam, fetch_model, games, hashtags, load, media, quality, render, roman, safe, templates, transcribe, usage, vocabulary
 
 class _FairQueue:
     """Whose video is next. Each person has their own line and the lines take turns, so someone who adds ten
@@ -111,7 +111,7 @@ on_clip_ready: list = []   # callbacks (job, clip), run once when a clip first f
 DEFAULTS = {"max_clips": 6, "min_len": 15, "max_len": 60, "style": "bounce", "layout": "blur", "quality": 720,
             "range_start": None, "range_end": None, "captions": True, "hook_text": "", "description_text": "",
             "lang": "en",        # lang: the language spoken
-            "template": "", "cap_lang": ""}   # cap_lang: the captions' language ("" is the language spoken)
+            "template": "", "cap_lang": "", "vocabulary": ""}   # cap_lang: the captions' language ("" is the language spoken)
 
 
 LIMITS = {"max_clips": (1, 20), "min_len": (5, 120), "max_len": (10, 180), "quality": (360, 2160)}
@@ -128,6 +128,9 @@ def clean_options(options) -> dict:
             continue
         if k in ("hook_text", "description_text"):     # kept even when empty: it clears the creator's own text for this video
             out[k] = creators.clean_hook(v) if k == "hook_text" else creators.clean_description(v)
+            continue
+        if k == "vocabulary":
+            out[k] = vocabulary.clean(v)
             continue
         if k not in DEFAULTS or v in ("", None):
             continue
@@ -177,7 +180,7 @@ def public(job) -> dict:
     """What the browser may see: no server paths, no owner id."""
     out = {k: v for k, v in job.items() if k not in HIDDEN}
     out["source"] = {k: v for k, v in job["source"].items() if k != "path"}
-    out["clips"] = [{k: v for k, v in c.items() if k not in ("src", "fixed_words", "fixed_for", "heard", "trans_words", "trans_for")}
+    out["clips"] = [{k: v for k, v in c.items() if k not in ("src", "fixed_words", "fixed_for", "heard", "trans_words", "trans_for", "vocabulary_original_text", "vocabulary_applied_text")}
                     for c in job["clips"] if c.get("status") != "dropped"]
     ai = job.get("ai") or {}
     out["ai"] = {"tokens": ai.get("tokens", 0), "note": ai.get("note", ""), "used": bool(ai.get("model"))}   # never the model, never raw errors
@@ -613,6 +616,131 @@ def save_post_text(job, clip, changes: dict):
         pass
 
 
+
+def resume_originals(path, blocks, checkpoint, resuming):
+    if not resuming or not path.exists():
+        return []
+    words = json.loads(path.read_text(encoding="utf-8"))
+    if checkpoint < len(blocks):
+        cutoff = blocks[checkpoint][0] / 16000
+        words = [w for w in words if w["s"] < cutoff]
+    return words
+
+
+_TEXT_FIELDS = ("title", "hook", "description", "hashtags")
+
+
+def _post_snapshot(clip):
+    return {key: list(clip[key]) if isinstance(clip[key], list) else clip[key] for key in _TEXT_FIELDS if key in clip}
+
+
+def _apply_text_aliases(text, aliases):
+    out = dict(text)
+    for key in ("title", "hook", "description"):
+        if isinstance(out.get(key), str):
+            out[key] = vocabulary.post_text(out[key], aliases)
+    if isinstance(out.get("hashtags"), list):
+        out["hashtags"] = [vocabulary.tag(vocabulary.replace(t, aliases).replace(" ", ""), aliases) for t in out["hashtags"]]
+    return out
+
+
+def correct_vocabulary(job, words, check=True):
+    spec = (job.get("options") or {}).get("vocabulary", "")
+    if not spec:
+        return [dict(w) for w in words]
+    if check:
+        aliases, pending = vocabulary.resolve(words, spec, job.get("vocabulary_aliases"))
+        job["vocabulary_aliases"] = aliases
+        job["vocabulary_pending"] = pending
+    else:
+        _, explicit = vocabulary.entries(spec)
+        aliases = {**job.get("vocabulary_aliases", {}), **explicit}
+    fixed, changes = vocabulary.enforce(words, aliases)
+    if changes:
+        audit = job.setdefault("vocabulary_changes", [])
+        for change in changes:
+            if change not in audit:
+                audit.append(change)
+        job["vocabulary_changes"] = audit[-1000:]
+    return fixed
+
+
+def vocabulary_text(job, clip):
+    _, explicit = vocabulary.entries((job.get("options") or {}).get("vocabulary", ""))
+    aliases = {**job.get("vocabulary_text_aliases", {}), **job.get("vocabulary_aliases", {}), **explicit}
+    current = _post_snapshot(clip)
+    original = clip.setdefault("vocabulary_original_text", _post_snapshot(clip))
+    last = clip.get("vocabulary_applied_text") or {}
+    for key, value in current.items():
+        if key in last and value != last[key]:
+            original[key] = list(value) if isinstance(value, list) else value
+    clip.update(_apply_text_aliases(original, aliases))
+    clip["vocabulary_applied_text"] = _post_snapshot(clip)
+
+
+_vocabulary_running = set()
+
+
+def update_vocabulary(job, value):
+    with _lock:
+        if job["id"] in _vocabulary_running:
+            raise ValueError("This video's names are already being updated. Wait for it to finish.")
+        _vocabulary_running.add(job["id"])
+    try:
+        return _update_vocabulary(job, value)
+    finally:
+        with _lock:
+            _vocabulary_running.discard(job["id"])
+
+
+def _update_vocabulary(job, value):
+    spec = vocabulary.clean(value)
+    if job["status"] in ("queued", "running", "live") or any(c.get("status") in ("queued", "rendering") for c in job.get("clips", [])):
+        raise ValueError("Wait until this video and its clips have finished.")
+    d = Path(job["dir"])
+    path = d / "words.json"
+    if not path.is_file():
+        raise ValueError("This video has no saved transcript. Add the video again with its vocabulary.")
+    original = d / "words.original.json"
+    if not original.exists():
+        shutil.copyfile(path, original)
+    words = json.loads(original.read_text(encoding="utf-8"))
+    _, previous_explicit = vocabulary.entries((job.get("options") or {}).get("vocabulary", ""))
+    previous = {**job.get("vocabulary_aliases", {}), **previous_explicit}
+    previous_text_aliases = job.get("vocabulary_text_aliases", {})
+    reverse = {}
+    for source, target in previous.items():
+        sources = [name for name, value in previous.items() if value.casefold() == target.casefold()]
+        if len(sources) == 1:
+            reverse[target] = source
+    for clip in job.get("clips", []):
+        if "vocabulary_original_text" not in clip:
+            clip["vocabulary_original_text"] = _apply_text_aliases(_post_snapshot(clip), reverse)
+            clip["vocabulary_applied_text"] = _post_snapshot(clip)
+    job["options"]["vocabulary"] = spec
+    job.update(vocabulary_aliases={}, vocabulary_changes=[], vocabulary_pending=[], vocabulary_text_aliases={})
+    words = correct_vocabulary(job, words)
+    replacements = {k.casefold(): v for k, v in job.get("vocabulary_aliases", {}).items()}
+    for source, target in previous.items():
+        replacement = replacements.get(source.casefold())
+        if replacement and replacement != target:
+            job["vocabulary_text_aliases"][target] = replacement
+        if replacement:
+            for earlier, value in previous_text_aliases.items():
+                if value.casefold() == target.casefold():
+                    job["vocabulary_text_aliases"][earlier] = replacement
+    path.write_text(json.dumps(words), encoding="utf-8")
+    for clip in job.get("clips", []):
+        vocabulary_text(job, clip)
+        for key in ("fixed_words", "fixed_for", "trans_words", "trans_for", "heard"):
+            clip.pop(key, None)
+    save(job)
+    for clip in job.get("clips", []):
+        if clip.get("status") != "dropped":
+            request_render(job["id"], clip["id"], {})
+    return job
+
+
 def spoken_in(job, clip) -> str:
     """What is said during a clip, from the video's transcript."""
     try:
@@ -854,7 +982,9 @@ def render_one(job, clip, words):
         # the last word on it: whatever was said, nothing is drawn in Hindi or Urdu script
         # (Urdu or Hindi asked for in their own script: drawn in it; any other language: never Hindi or Urdu script)
         script = tl if tl in ("hi", "ur") and raw and clip.get("trans_for") == span + [tl] else ""
-        local.update(script=script, cap_lang=tl)
+        raw = correct_vocabulary(job, raw, check=False)
+        vocabulary_text(job, clip)
+        local.update(script=script, cap_lang=tl, hook=roman.to_roman(clip.get("hook") or ""))
         near = [dict(w, s=w["s"] - off, e=w["e"] - off) for w in (raw if script or not raw else roman.words(raw))]
         who = creators.get(job["creator"]) if job.get("creator") else None
         if who or job.get("campaign"):   # its campaign's hashtags first, the campaign's logo and small text on the video
@@ -1407,6 +1537,10 @@ def _run_job(job):
     # The transcript of the next part is written while the AI is still reading this one (the AI is a wait on the
     # network, the transcript is work on this machine), so neither waits for the other.
     ahead = ThreadPoolExecutor(2, thread_name_prefix="ahead")
+    original_path = d / "words.original.json"
+    if not original_path.exists() and (d / "words.json").exists():
+        shutil.copyfile(d / "words.json", original_path)
+    originals = resume_originals(original_path, blocks, done_blocks, resuming)
     heard, now_on = {}, [done_blocks]
 
     def hear(i):
@@ -1440,6 +1574,15 @@ def _run_job(job):
             hear(bi)
             hear(bi + 1)
             bw = heard.pop(bi).result()
+        if not forcing:
+            originals += [dict(w, s=round(w["s"] + shift, 2), e=round(w["e"] + shift, 2)) for w in bw]
+            original_path.write_text(json.dumps(originals), encoding="utf-8")
+        corrected = correct_vocabulary(job, [dict(w, s=round(w["s"] + shift, 2), e=round(w["e"] + shift, 2)) for w in bw])
+        bw = [dict(w, s=round(w["s"] - shift, 2), e=round(w["e"] - shift, 2)) for w in corrected]
+        if forcing:
+            words = sorted([w for w in words if not a / 16000 <= w["s"] < b / 16000] +
+                           [dict(w, s=round(w["s"] + shift, 2), e=round(w["e"] + shift, 2)) for w in bw], key=lambda w: w["s"])
+            (d / "words.json").write_text(json.dumps(words), encoding="utf-8")
         _set(job, progress=max(job["progress"], 0.14 + 0.78 * (b - lo) / max(1, hi - lo)))
         if not forcing:
             words += [dict(w, s=round(w["s"] + shift, 2), e=round(w["e"] + shift, 2)) for w in bw]
@@ -1517,8 +1660,10 @@ def _run_job(job):
         job["empty_since"] = time.time()     # its source is kept a few days, for "Clip anyway"
     job["ai"] = {"model": model, "tokens": tokens, "log": notes[-5:], "note": ""}
     stage = "Done" if clips else "Done, but nothing clip-worthy was found"
-    if forcing and not clips:
+    if not clips and not words:
         stage = "Done, but there was no speech to clip"
+    elif forcing and not clips:
+        stage = "Done, but the AI selected no clips. Try a different model or adjust the clip options."
     _set(job, status="done", stage=stage, progress=1.0, took=round(time.time() - t0))
     try:
         from . import notices

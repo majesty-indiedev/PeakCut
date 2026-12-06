@@ -1,5 +1,9 @@
 # PeakCut
 
+> Personal development fork maintained by [majesty-indiedev](https://github.com/majesty-indiedev).
+> `main` follows the [original project](https://github.com/haziqahmedqasmi/PeakCut); `staging` contains the maintained local version,
+> including per-video vocabulary corrections and factual-video clip selection. This fork is not the official PeakCut service.
+
 Turn long videos and live streams into captioned vertical clips, ready to post. Free and open source: run it on
 your own computer or server, with your own AI key.
 
@@ -203,6 +207,22 @@ default it is the `data` folder inside PeakCut. **Settings, Storage** shows the 
 has, opens it in one click, and lets you move it to another drive: choose the new folder, and PeakCut moves
 everything there the next time it starts. If the drive is nearly full, PeakCut says so and stops taking new videos
 until there is room. (`PEAKCUT_DATA` in `.env` still works and takes priority.)
+
+## Maintaining this fork
+
+Install the `staging` branch for the customized app. Keep the fork as `origin` and the author's repository as `upstream`.
+In the local, ignored `.env`, point the update checker at the maintained branch:
+
+```ini
+PEAKCUT_UPDATE_REPO=majesty-indiedev/PeakCut
+PEAKCUT_UPDATE_BRANCH=staging
+```
+
+For a new upstream version, create an integration branch from `staging`, fetch `upstream`, and merge `upstream/main`.
+Resolve conflicts while keeping the vocabulary feature and regression tests, then run `python tests/run.py` and review the
+result before merging into `staging`. Update the local app from `origin/staging` only after that review. Do not use a
+force reset or GitHub's discard-changes action on the customized branch. Use GitHub's Sync fork on `main` to maintain the
+unmodified upstream mirror; it does not update `staging` by itself.
 
 ## Updating
 

@@ -3628,6 +3628,9 @@ function drawAdd(variant) {
         ${stepper("o_min", "Shortest", cr?.min_len ?? 15, 5, 120, 5, "s")}
         ${stepper("o_maxlen", "Longest", cr?.max_len ?? 60, 10, 180, 5, "s")}
       </div></div>
+      <div class="ob wide"><label class="f"><span class="ot" style="margin:0">Names and corrections <span style="font-weight:400">(optional)</span></span>
+        <textarea id="o_vocabulary" rows="3" maxlength="3000" aria-label="Names and corrections" placeholder="Tsopoli&#10;Estate Masters&#10;Chopoli => Tsopoli"></textarea></label>
+        <p class="help">One name per line. Names guide spelling checks; use misheard name =&gt; correct name for a confirmed correction. Prices and measurements stay unchanged.</p></div>
       <div class="ob wide"><label class="f"><span class="ot" style="margin:0">Big text on every clip <span style="font-weight:400">(optional)</span></span>
         <input id="o_hook" maxlength="60" autocomplete="off" value="${esc(c?.hook_text || "")}" placeholder="Left empty, the AI writes a different one for each clip" aria-label="Big text on every clip"></label></div>
       <div class="ob wide"><label class="f"><span class="ot" style="margin:0">Description for every clip <span style="font-weight:400">(optional)</span></span>
@@ -3738,6 +3741,7 @@ function jobOptions() {
   const capt = $("#o_captions");          // sent when it is off, or changed by hand: otherwise the style and the streamer decide
   if (capt && (!capt.checked || capt.dataset.overridden)) o.captions = capt.checked;
   if ($("#o_lang")?.value) o.lang = $("#o_lang").value;      // the language spoken
+  if ($("#o_vocabulary")) o.vocabulary = $("#o_vocabulary").value.trim();
   if ($("#o_caplang")?.value) o.cap_lang = $("#o_caplang").value;   // the captions' language
   if (n("#o_from") !== null) o.range_start = n("#o_from") * 60;
   if (n("#o_to") !== null) o.range_end = n("#o_to") * 60;
@@ -4206,6 +4210,28 @@ setInterval(() => {
     const pp = $(`[data-pp="${CSS.escape(id)}"]`); if (pp) pp.textContent = Math.floor(S.prog[id] * 100);
   });
 }, 120);
+function editVocabulary(j) {
+  const dlg = $("#formdlg");
+  dlg.onclose = null;
+  dlg.innerHTML = `<form class="dlg"><h2>Names and corrections</h2>
+    <p class="help">Add the names used in this video, one per line. For a confirmed correction, write Chopoli =&gt; Tsopoli. The original transcript is kept. Saving updates captions and post text and re-makes this video's clips.</p>
+    <label class="f"><span>Names and corrections</span><textarea id="vocabulary_edit" rows="7" maxlength="3000" aria-label="Names and corrections">${esc(j.options?.vocabulary || "")}</textarea></label>
+    ${j.vocabulary_changes?.length ? `<p class="help"><b>Corrections applied</b><br>${j.vocabulary_changes.slice(0, 12).map(x => `${esc(fmt(x.s))}: ${esc(x.before)} → ${esc(x.after)}`).join("<br>")}</p>` : ""}
+    ${j.vocabulary_pending?.length ? `<p class="help"><b>Uncertain matches kept unchanged</b><br>${j.vocabulary_pending.map(x => `${esc(x.before)} → ${esc(x.after)}`).join("<br>")}<br>Add an explicit correction above to confirm a match.</p>` : ""}
+    <p class="err" id="vocabulary_error" hidden></p>
+    <div class="dlg-foot"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save and update clips</button></div></form>`;
+  $("form", dlg).onsubmit = async e => {
+    e.preventDefault();
+    if (e.submitter?.value === "cancel") { dlg.close(); return; }
+    const button = e.submitter; button.disabled = true;
+    try {
+      const nj = await send(`/api/jobs/${encodeURIComponent(j.id)}/vocabulary`, {vocabulary: $("#vocabulary_edit").value}, "PUT");
+      Object.assign(j, nj); dlg.close(); render(); tick(); toast("Names saved. Updated clips are being made.", "ok");
+    } catch (err) { const el = $("#vocabulary_error"); el.hidden = false; el.textContent = err.message; button.disabled = false; }
+  };
+  dlg.showModal(); $("#vocabulary_edit").focus();
+}
+
 function jobHtml(j) {
   const busy = j.status === "queued" || j.status === "running";
   const who = !creatorId() && j.creator ? S.creators.find(c => c.id === j.creator)?.name : "";
@@ -4214,6 +4240,7 @@ function jobHtml(j) {
   const pic = j.thumbUrl ? `<img src="${esc(j.thumbUrl)}" alt="" loading="lazy">` : j.thumb ? `<img src="/media/${esc(j.id)}/thumb.jpg" alt="" loading="lazy">` : ic(j.source?.type === "file" ? "film" : "link");
   return `<div class="job-head"><div class="jt"><span class="jthumb">${pic}${j.duration ? `<span class="du">${fmt(j.duration)}</span>` : ""}</span><div style="min-width:0"><h3>${esc(j.title || j.source.name)}</h3><p class="sub">${campChip(campOf(j))}${j.video_deleted ? `<span class="pill">Video deleted · clips kept</span> ` : ""}${meta}</p></div></div>
       <div class="row" style="flex-wrap:nowrap;gap:4px">${busy ? "" : `
+        ${j.kind !== "live" ? `<button class="btn sm ghost" data-act="vocabulary" data-j="${esc(j.id)}">Names and corrections</button>` : ""}
         ${j.clips.some(c => c.status === "done") ? `<button class="btn sm icon ghost" data-act="dlall" data-j="${j.id}" title="Download all clips of this video" aria-label="Download all clips of this video">${ic("down")}</button>` : ""}
         <button class="btn sm icon ghost" data-act="deljob" data-j="${j.id}" title="Delete" aria-label="Delete this video and its clips">${ic("trash")}</button>
         <label class="selck" title="Select this video and its clips"><input type="checkbox" data-sel="j:${j.id}" ${sel().has("j:" + j.id) ? "checked" : ""} aria-label="Select this video"></label>`}</div></div>
@@ -6608,6 +6635,7 @@ document.addEventListener("click", async e => {
       const j = jobOf(d.j); if (j) Object.assign(j, nj);
       render(); toast("Cancelled.", "ok"); return tick();
     }
+    if (a === "vocabulary") return editVocabulary(jobOf(d.j));
     if (a === "clipanyway") {
       b.disabled = true; const was = b.innerHTML; b.innerHTML = `<span class="spin" style="width:14px;height:14px;border-width:2px"></span>Starting…`;
       try {
