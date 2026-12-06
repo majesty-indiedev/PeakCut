@@ -46,7 +46,7 @@ def _day(t):
 def _mirror(p):
     """Copy the post's state onto its clip so the clip card can show it."""
     job = jobs.get(p["job"])
-    clip = next((c for c in job["clips"] if c["id"] == p["clip"]), None) if job else None
+    clip = jobs.post_item(job, p["clip"])
     if clip is not None:
         clip.setdefault("posts", {})[p["id"]] = {k: p.get(k) for k in ("account", "account_name", "platform", "status", "url", "due_at", "error", "processing")}
         jobs.save(job)
@@ -170,7 +170,7 @@ def _post(p):
         _save()
         return
     job = jobs.get(p["job"])
-    clip = next((c for c in job["clips"] if c["id"] == p["clip"]), None) if job else None
+    clip = jobs.post_item(job, p["clip"])
     acc = accounts.get(p["account"])
     try:
         if clip and clip.get("status") in ("queued", "rendering"):
@@ -182,11 +182,11 @@ def _post(p):
             raise RuntimeError("The clip no longer exists or is not finished.")
         if not acc:
             raise RuntimeError("That account was disconnected.")
-        path = Path(job["dir"]) / "clips" / clip["file"]
+        path = jobs.post_path(job, clip)
         creator = creators.get(job["creator"]) or dict(creators.DEFAULTS, name="clips")
         title, cap = clip.get("title") or clip.get("hook") or "Clip", _caption(clip, creator)
         if acc["platform"] == "youtube":
-            rid, url = accounts.youtube_upload(acc, path, title, cap + "\n\n#Shorts", clip.get("hashtags", []), creator["privacy"])
+            rid, url = accounts.youtube_upload(acc, path, title, cap if clip["id"] == "original" else cap + "\n\n#Shorts", clip.get("hashtags", []), creator["privacy"])
         elif acc["platform"] == "instagram":
             rid, url = accounts.instagram_upload(acc, path, f"{title}\n\n{cap}", job["id"])
         elif acc["platform"] == "tiktok":
@@ -435,9 +435,12 @@ def _row(p, names) -> dict:
     r["creator_name"] = names.get(p.get("creator"), "")
     r["at"] = p.get("posted_at") if p["status"] == "posted" and p.get("posted_at") else p["due_at"]
     job = jobs.get(p["job"])
-    clip = next((c for c in job["clips"] if c["id"] == p["clip"]), None) if job else None
+    clip = jobs.post_item(job, p["clip"])
     r["cover"] = f"/media/{job['id']}/{clip['cover']}?v={clip.get('version', 0)}" if clip and clip.get("cover") else ""
     r["clip_ok"] = bool(clip and clip.get("status") == "done")
+    if p["clip"] == "original":
+        r["clip_ok"] = bool(clip and jobs.original_path(job))
+        r["cover"] = f"/media/{job['id']}/thumb.jpg" if job and job.get("thumb") else ""
     return r
 
 

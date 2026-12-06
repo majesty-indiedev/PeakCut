@@ -253,7 +253,7 @@ def read_clip_link(token: str):
         if not hmac.compare_digest(sig, want):
             return None
         uid, job_id, name, until = json.loads(base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)))
-        if time.time() > until or not re.fullmatch(r"[\w\-]+\.mp4", name):
+        if time.time() > until or not re.fullmatch(r"[\w\-]+\.(mp4|mov|mkv|webm|m4v|ts|flv)", name):
             return None
         return uid, job_id, name
     except (ValueError, TypeError):

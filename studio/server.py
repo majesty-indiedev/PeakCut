@@ -1001,7 +1001,6 @@ def _upload_name(raw) -> tuple:
 @app.post("/api/upload")
 def create_from_file(file: UploadFile = File(...), options: str = Form("{}"), creator: str = Form("")):
     _need_verified()
-    _need_ai()
     _job_slots()
     name, ext = _upload_name(file.filename)
     if ext not in VIDEO_TYPES:
@@ -1013,6 +1012,8 @@ def create_from_file(file: UploadFile = File(...), options: str = Form("{}"), cr
         opts = opts if isinstance(opts, dict) else {}
     except ValueError:
         opts = {}
+    if opts.get("mode") != "original":
+        _need_ai()
     updir = config.TMP_DIR / "uploads"
     updir.mkdir(exist_ok=True)
     tmp = updir / f"{os.urandom(8).hex()}{ext}"
@@ -1104,7 +1105,8 @@ def upload_start(body: dict = Body(...)):
     _need_verified()
     _job_slots()
     _quota()
-    _need_ai()                                   # no working AI key, no clipping
+    if not isinstance(body.get("options"), dict) or body["options"].get("mode") != "original":
+        _need_ai()                               # originals do not use AI
     _throttle("upstart:" + ctx.uid(), 30, 600)
     name, ext = _upload_name(body.get("name"))
     if ext not in VIDEO_TYPES:
@@ -1289,6 +1291,40 @@ def _clip_or_404(jid: str, cid: str):
     if not clip:
         raise HTTPException(404, "No such clip")
     return job, clip
+
+
+@app.post("/api/jobs/{jid}/original")
+def prepare_original(jid: str):
+    job = _job_or_404(jid)
+    if job.get("status") in ("queued", "running", "live"):
+        raise HTTPException(409, "Wait for this video to finish preparing first.")
+    try:
+        jobs.prepare_original(job)
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(409, str(e))
+    return jobs.public(job)
+
+
+@app.put("/api/jobs/{jid}/original/text")
+def original_text(jid: str, body: dict = Body(...)):
+    job = _job_or_404(jid)
+    original = job.get("original")
+    if not original or not jobs.original_path(job):
+        raise HTTPException(409, "Prepare the original video first.")
+    _throttle("originaltext:" + ctx.uid(), 120, 600)
+    try:
+        jobs.save_post_text(job, original, body)
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, str(e))
+    return jobs.public(job)
+
+
+@app.get("/api/jobs/{jid}/original/video")
+def original_video(jid: str):
+    path = jobs.original_path(_job_or_404(jid))
+    if path is None:
+        raise HTTPException(404, "The original file is no longer here.")
+    return FileResponse(path, headers={"Cache-Control": "private, no-store"})
 
 
 @app.put("/api/jobs/{jid}/clips/{cid}/text")
@@ -2406,10 +2442,11 @@ def public_clip(token: str):
     uid, job_id, name = got
     with ctx.as_user(uid):
         job = jobs.get(job_id) if re.fullmatch(r"[\w\-]{8,60}", job_id) else None
-        f = Path(job["dir"]) / "clips" / name if job else None
+        original = jobs.original_path(job)
+        f = original if original and original.name == name else Path(job["dir"]) / "clips" / name if job else None
     if not f or not f.is_file():
         raise HTTPException(404)
-    return FileResponse(f, media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
+    return FileResponse(f, headers={"Cache-Control": "private, no-store"})
 
 
 # ---------------------------------------------------------------- where PeakCut keeps everything (Settings, Storage)
@@ -2481,9 +2518,11 @@ def apps_put(request: Request, body: dict = Body(...)):
 @app.post("/api/posts")
 def add_posts(body: dict = Body(...)):
     job = jobs.get(str(body.get("job")))
-    clip = next((c for c in job["clips"] if c["id"] == body.get("clip")), None) if job else None
+    clip = jobs.post_item(job, body.get("clip"))
     if not clip or clip.get("status") != "done":
         raise HTTPException(404, "That clip is not ready")
+    if clip["id"] == "original" and not jobs.original_path(job):
+        raise HTTPException(409, "The original file is no longer here. Upload the video again.")
     try:
         made = posting.enqueue(job, clip, [str(a) for a in body.get("accounts", [])][:20], now=bool(body.get("now")), at=body.get("at"), day=body.get("day"))
     except ValueError as e:

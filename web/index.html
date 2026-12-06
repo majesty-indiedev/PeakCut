@@ -2263,6 +2263,7 @@ textarea.cpg-in{height:auto;padding:8px 12px;resize:vertical}.cpg-in:focus{borde
   </main>
 </div>
 <dialog id="clipdlg"></dialog>
+<dialog id="originaldlg"></dialog>
 <dialog id="formdlg"></dialog>
 <dialog id="schdlg" aria-label="Scheduled post"></dialog>
 <input type="file" id="file" accept="video/*" multiple hidden>
@@ -3618,6 +3619,7 @@ function drawAdd(variant) {
       ${c || !tplAll().length ? "" : tplChip("o_tpl", S.tpl.default)}
       <span class="grow"></span>
       ${c ? "" : `<button type="button" class="chip chip-ic" data-act="toggleopts" aria-expanded="false" title="Options" aria-label="Options">${ic("sliders")}</button>`}
+      <button type="button" class="btn" id="originalBtn" data-act="prepareoriginal">${ic("send")}Prepare original</button>
       <button class="btn primary" id="goBtn">${ic("scissors")}Make clips</button>
     </div>
     <p class="hq-note" id="hqnote" hidden>${ic("bolt")}This style zooms in, so its clips are fetched in high quality. They take a little longer.</p>
@@ -3825,6 +3827,7 @@ function drawAtt() {
   $("#att")?.classList.toggle("has", !!h);
   const u = $("#url"); if (u) u.placeholder = A.links.length || A.files.length ? "Paste another link" : "Paste a YouTube, Twitch or Kick video link";
   const b = $("#goBtn");
+  const ob = $("#originalBtn"); if (ob) ob.disabled = A.busy;
   if (b) { b.disabled = A.busy;
     const k = A.files.length + A.links.filter(l => l.state === "ok").length;
     const upl = A.files.find(f => f.state === "up");
@@ -3962,17 +3965,20 @@ function langNote(A, lang) {
     ${onlyYT ? `<button type="button" class="btn sm" data-act="langgo" data-v="${esc(lang)}">Make clips with YouTube's captions</button>` : ""}
     <button type="button" class="btn sm ghost" data-act="langno">Cancel</button></span></span></div>`);
 }
-async function makeClips() {      // never leaves the button stuck: anything unexpected puts it back and says so
-  try { await makeClipsRun(); }
+async function makeClips(original = false) {      // never leaves the button stuck: anything unexpected puts it back and says so
+  try { await makeClipsRun(original === true); }
   catch (e) {
     const A = att(); A.busy = false; A.files.forEach(f => { if (f.state === "up") f.state = "ready"; });
     for (const id of PENDING.keys()) S.jobs = S.jobs.filter(x => x.id !== id); PENDING.clear();
     drawAtt(); render(); toast(`Couldn't start: ${e.message || e}`, "bad");
   }
 }
-async function makeClipsRun() {
+async function makeClipsRun(original = false) {
   const A = att();
   if (A.busy) return;
+  if (original && (!A.files.length || A.links.length || $("#url")?.value.trim())) {
+    return toast("Add a video file with Upload, and remove any links to prepare an original video.", "bad");
+  }
   const typed = pickLink($("#url")?.value.trim()) || $("#url")?.value.trim();
   if (typed && looksLink(typed) && !isChannel(typed)) { clearTimeout(linkTimer); takeLink(A, typed, $("#url")); }
   if (A.links.some(l => l.state === "wait")) {   // still looking a link up: start as soon as it is found
@@ -3987,7 +3993,7 @@ async function makeClipsRun() {
     return;
   }
   const lang = $("#o_lang")?.value || "en", sp = speechLangs()[lang];
-  if (sp && sp.state === "missing" && A.langOk !== lang) return langNote(A, lang);
+  if (!original && sp && sp.state === "missing" && A.langOk !== lang) return langNote(A, lang);
   $("#langnote")?.remove();
   A.busy = true; drawAtt();
   let started = 0, failed = 0;
@@ -3999,7 +4005,7 @@ async function makeClipsRun() {
     if (r.top >= 90 && r.top <= innerHeight * .5) return;
     sc.scrollBy({top: r.top - 140, behavior: "smooth"});
   };
-  const who = targetCreator(), opts = jobOptions();
+  const who = targetCreator(), opts = {...jobOptions(), mode: original ? "original" : "clips"};
   const links = A.links.filter(x => x.state === "ok"), files = [...A.files];
   const hold = (name, extra) => { const j = {id: "pending-" + Math.random().toString(36).slice(2), kind: "video", creator: who || null, status: "queued", stage: "Starting", progress: 0.01,
     clips: [], options: opts, source: {type: "url", name}, title: "", campaign: opts.campaign || "", ...extra}; PENDING.set(j.id, j); S.jobs.unshift(j); return j; };
@@ -4032,7 +4038,7 @@ async function makeClipsRun() {
   A.files = A.files.filter(f => { if (f.state === "done") { URL.revokeObjectURL(f.src); return false; } return true; });
   A.busy = false; drawAtt();
   if (started) {
-    toast(`${started === 1 ? "Your video is" : started + " videos are"} being clipped now.`, "ok");
+    toast(original ? "Original uploaded. Use Post original to write your post and choose accounts." : `${started === 1 ? "Your video is" : started + " videos are"} being clipped now.`, "ok");
     tick();
   } else if (failed) {
     // say why right here: people missed the small reason on the video and reported "not working" instead
@@ -4240,7 +4246,8 @@ function jobHtml(j) {
   const pic = j.thumbUrl ? `<img src="${esc(j.thumbUrl)}" alt="" loading="lazy">` : j.thumb ? `<img src="/media/${esc(j.id)}/thumb.jpg" alt="" loading="lazy">` : ic(j.source?.type === "file" ? "film" : "link");
   return `<div class="job-head"><div class="jt"><span class="jthumb">${pic}${j.duration ? `<span class="du">${fmt(j.duration)}</span>` : ""}</span><div style="min-width:0"><h3>${esc(j.title || j.source.name)}</h3><p class="sub">${campChip(campOf(j))}${j.video_deleted ? `<span class="pill">Video deleted · clips kept</span> ` : ""}${meta}</p></div></div>
       <div class="row" style="flex-wrap:nowrap;gap:4px">${busy ? "" : `
-        ${j.kind !== "live" ? `<button class="btn sm ghost" data-act="vocabulary" data-j="${esc(j.id)}">Names and corrections</button>` : ""}
+        ${j.original_available ? `<button class="btn sm primary" data-act="openoriginal" data-j="${esc(j.id)}">${ic("send")}Post original</button>` : ""}
+        ${j.kind !== "live" && j.kind !== "original" ? `<button class="btn sm ghost" data-act="vocabulary" data-j="${esc(j.id)}">Names and corrections</button>` : ""}
         ${j.clips.some(c => c.status === "done") ? `<button class="btn sm icon ghost" data-act="dlall" data-j="${j.id}" title="Download all clips of this video" aria-label="Download all clips of this video">${ic("down")}</button>` : ""}
         <button class="btn sm icon ghost" data-act="deljob" data-j="${j.id}" title="Delete" aria-label="Delete this video and its clips">${ic("trash")}</button>
         <label class="selck" title="Select this video and its clips"><input type="checkbox" data-sel="j:${j.id}" ${sel().has("j:" + j.id) ? "checked" : ""} aria-label="Select this video"></label>`}</div></div>
@@ -4249,6 +4256,7 @@ function jobHtml(j) {
       ? `<div class="noclips"><span class="nc-ic">${ic("scissors")}</span><div><b>No clip-worthy moments found</b><span>The AI didn't rate any moment highly enough. Press Clip anyway and it looks again, closely, and makes clips from the best moments there are.</span></div>
           <button class="btn primary" data-act="clipanyway" data-j="${esc(j.id)}">${ic("scissors")}Clip anyway</button></div>`
       : j.status === "done" && !j.clips.length ? `<p class="sub">${esc(j.stage)}</p>` : ""}
+    ${j.original ? `<div class="row" style="flex-wrap:wrap">${postPills(j.original)}</div>` : ""}
     ${j.error && isYtRefused(j) ? getVid(j) : j.error ? `<div class="err">${esc(j.error)}<button class="rep" data-act="report" data-ctx="${esc("Video failed: " + (j.title || j.source.name || "") + " | " + j.error)}">Report this</button></div>` : ""}${j.ai?.note ? `<p class="sub">${esc(j.ai.note)}</p>` : ""}`;
 }
 /* ---- selecting several videos and clips: delete or download them together */
@@ -6074,6 +6082,49 @@ async function drawSettings() {
 async function saveSettings() { const d = {}; $$("#sform [data-s]").forEach(i => d[i.dataset.s] = i.value); await send("/api/settings", d, "PUT"); }
 
 /* ============================================================ clip editor */
+async function openOriginal(jid) {
+  const j = await send(`/api/jobs/${jid}/original`, {});
+  const existing = jobOf(jid); if (existing) Object.assign(existing, j);
+  const c = j.original, dlg = $("#originaldlg");
+  const done = Object.values(c.posts || {}).filter(p => ["posted", "scheduled", "posting"].includes(p.status));
+  const accs = (S.accounts || []).filter(a => !done.some(p => p.account === a.id));
+  dlg.innerHTML = `<form class="dlg" id="originalform" data-j="${esc(jid)}">
+    <h2>Post original video</h2><p class="help">Full video · ${fmt(j.duration)} · original size and audio. No clipping or AI needed.</p>
+    <video src="/api/jobs/${esc(jid)}/original/video" controls playsinline preload="metadata" style="width:100%;max-height:260px;background:#17130f;border-radius:12px"></video>
+    <label class="f">Title<input name="title" aria-label="Original video title" maxlength="100" required value="${esc(c.title || "")}"></label>
+    <label class="f">Description<textarea name="description" aria-label="Original video description" rows="4" maxlength="2000">${esc(c.description || "")}</textarea></label>
+    <label class="f">Hashtags<input name="hashtags" aria-label="Original video hashtags" value="${esc((c.hashtags || []).map(h => "#" + h).join(" "))}" placeholder="#property #realestate"></label>
+    <div id="originalstatus">${clipWhere(c, false)}</div>
+    <h3>Post to</h3>
+    ${accs.length ? `<label class="sch-acc"><input type="checkbox" id="originalall">Select all accounts</label><div class="ce2-accs">${accs.map(a => `<label class="sch-acc"><input type="checkbox" name="accounts" value="${esc(a.id)}">${schPlat(a.platform)}<span>${esc(a.name)}</span></label>`).join("")}</div>`
+      : `<p class="help">${S.accounts?.length ? "This original is already posted or queued for every connected account." : "Connect a social account in Settings → Connected apps to publish this video."}</p>`}
+    <p class="help">YouTube receives the full video without an added #Shorts tag. Instagram and TikTok receive the full video through their existing posting connections; each platform checks its supported length and format.</p>
+    <div class="dlg-foot" style="flex-wrap:wrap"><button type="button" class="btn" data-act="originalclose">Close</button><button type="submit" class="btn">Save draft</button>${accs.length ? `<button type="button" class="btn" data-act="originalschedule">Schedule</button><button type="button" class="btn primary" data-act="originalpost">${ic("send")}Post now</button>` : ""}</div>
+  </form>`;
+  if (!dlg.open) dlg.showModal();
+  $("#originalall")?.addEventListener("change", e => $$("#originalform [name=accounts]").forEach(i => i.checked = e.target.checked));
+  $("#originalform").onsubmit = async e => { e.preventDefault(); try { await saveOriginal(); toast("Original post draft saved", "ok"); } catch (err) { toast(err.message, "bad"); } };
+}
+async function saveOriginal() {
+  const f = $("#originalform");
+  if (!f.reportValidity()) throw new Error("Add a title for your video.");
+  const j = await send(`/api/jobs/${f.dataset.j}/original/text`, {title: f.elements.title.value, description: f.elements.description.value, hashtags: f.elements.hashtags.value}, "PUT");
+  const existing = jobOf(j.id); if (existing) Object.assign(existing, j);
+  return j;
+}
+async function postOriginal(later) {
+  const f = $("#originalform"), jid = f.dataset.j;
+  const accs = $$("#originalform [name=accounts]:checked").map(i => i.value);
+  if (!accs.length) return toast("Choose at least one account.", "bad");
+  await saveOriginal();
+  let at;
+  if (later) { at = await pickTime("Schedule original video", `The full video goes to ${accs.length} account(s).`, null, "Schedule"); if (!at) return; }
+  else if (!await ask("Post original now?", `The full video goes to ${accs.length} selected account(s) straight away.`, "Post now")) return;
+  const r = await send("/api/posts", {job: jid, clip: "original", accounts: accs, now: !later, ...(later ? {at} : {})});
+  toast(later ? (r.paused ? "Scheduled. Posting is paused; resume it on the Schedule page." : "Original video scheduled.") : "Posting original video. Check each account's status on the video.", "ok");
+  await tick(); await openOriginal(jid);
+}
+$("#originaldlg").addEventListener("close", () => { $("#originaldlg").innerHTML = ""; });
 function openClip(jid, cid) { D.jid = jid; D.cid = cid; D.sig = ""; drawClipDlg(true); $("#clipdlg").showModal(); }
 function drawClipDlg(full) {
   const j = jobOf(D.jid), c = j?.clips.find(x => x.id === D.cid), dlg = $("#clipdlg");
@@ -6232,6 +6283,10 @@ function render() {
   if (S.view === "overview") drawHomeLive();
   if ($("#clog")) drawLog();
   if (D.jid) drawClipDlg(false);
+  if ($("#originaldlg").open) {
+    const j = jobOf($("#originalform")?.dataset.j);
+    if (j?.original) put($("#originalstatus"), clipWhere(j.original, false));
+  }
 }
 async function tick() {
   try {
@@ -6337,6 +6392,10 @@ document.addEventListener("click", async e => {
   const a = b.dataset.act, d = b.dataset;
   if (b.tagName === "A") e.preventDefault();
   try {
+    if (a === "prepareoriginal") return await makeClips(true);
+    if (a === "openoriginal") return await openOriginal(d.j);
+    if (a === "originalclose") return $("#originaldlg").close();
+    if (a === "originalpost" || a === "originalschedule") { b.disabled = true; try { return await postOriginal(a === "originalschedule"); } finally { b.disabled = false; } }
     if (a === "go") { closePops();
       if (S.tplEdit?.dirty && !await ask("Leave without saving?", "Your changes to this style are lost.", "Leave", true)) return;
       if (S.tplEdit) { tplDraftClear(); S.tplEdit = null; }
@@ -6782,7 +6841,7 @@ document.addEventListener("click", async e => {
     if (a === "schday") { const st = schState(); st.mode = "week"; st.start = schMonday(+d.t); try { localStorage.setItem("schView", "week"); } catch {} st.data = null; return loadSchedule(); }
     if (a === "schpause") { await send("/api/settings", {paused: !schState().data?.paused}, "PUT"); return loadSchedule(); }
     if (a === "schopen") return schOpen(d.id);
-    if (a === "schclip") { schCloseDlg(); return openClip(d.j, d.c); }
+    if (a === "schclip") { schCloseDlg(); return d.c === "original" ? openOriginal(d.j) : openClip(d.j, d.c); }
     if (a === "schmove") {
       const p = schFind(d.id); if (!p) return;
       schCloseDlg();

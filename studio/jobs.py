@@ -121,6 +121,11 @@ def clean_options(options) -> dict:
     """Only known settings, each inside its allowed range. Raises ValueError on nonsense."""
     out = {}
     for k, v in (options if isinstance(options, dict) else {}).items():
+        if k == "mode":
+            if v not in ("clips", "original"):
+                raise ValueError("Choose Make clips or Prepare original.")
+            out[k] = v
+            continue
         if k == "captions":
             if not isinstance(v, bool):
                 raise ValueError("Captions must be on or off.")
@@ -180,6 +185,7 @@ def public(job) -> dict:
     """What the browser may see: no server paths, no owner id."""
     out = {k: v for k, v in job.items() if k not in HIDDEN}
     out["source"] = {k: v for k, v in job["source"].items() if k != "path"}
+    out["original_available"] = original_path(job) is not None
     out["clips"] = [{k: v for k, v in c.items() if k not in ("src", "fixed_words", "fixed_for", "heard", "trans_words", "trans_for", "vocabulary_original_text", "vocabulary_applied_text")}
                     for c in job["clips"] if c.get("status") != "dropped"]
     ai = job.get("ai") or {}
@@ -347,11 +353,11 @@ def get(jid):
 
 def busy_count() -> int:
     u = ctx.uid()
-    return sum(1 for j in list(_by_user.get(u, {}).values()) if j["kind"] == "video" and j["status"] in ("queued", "running"))
+    return sum(1 for j in list(_by_user.get(u, {}).values()) if j["kind"] in ("video", "original") and j["status"] in ("queued", "running"))
 
 
 def waiting_total() -> int:
-    return sum(1 for j in list(_jobs.values()) if j["kind"] == "video" and j["status"] == "queued")
+    return sum(1 for j in list(_jobs.values()) if j["kind"] in ("video", "original") and j["status"] == "queued")
 
 
 def queue_epoch() -> int:
@@ -363,6 +369,10 @@ def running_now() -> int:
 
 
 def create(source: dict, options: dict, enqueue=True, creator=None, kind="video") -> dict:
+    if (options or {}).get("mode") == "original":
+        if source.get("type") != "file" or kind == "live":
+            raise ValueError("Upload a video file to prepare an original.")
+        kind = "original"
     jid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:10]
     c = creators.get(creator) if creator else None
     asked = creators.campaign(c, (options or {}).get("campaign"))      # a video without a streamer can have one too
@@ -412,6 +422,53 @@ def create(source: dict, options: dict, enqueue=True, creator=None, kind="video"
 def enqueue(job):
     save(job)
     _q.put(("job", job["id"], None), user=job["user"])
+
+
+def original_path(job):
+    """Only a complete source in this video's own folder, never a clip or live segment."""
+    if not job or job.get("kind") == "live" or job.get("video_deleted"):
+        return None
+    paths = sorted(p for p in _source_files(job) if p.suffix.lower() in (".mp4", ".mov", ".mkv", ".webm", ".m4v", ".ts", ".flv"))
+    name = (job.get("original") or {}).get("file")
+    return next((p for p in paths if not name or p.name == name), None)
+
+
+def post_item(job, cid):
+    if not job:
+        return None
+    return job.get("original") if cid == "original" else next((c for c in job["clips"] if c["id"] == cid), None)
+
+
+def post_path(job, item):
+    if item.get("id") == "original":
+        path = original_path(job)
+        if path is None:
+            raise ValueError("The original file is no longer here. Upload the video again.")
+        return path
+    return Path(job["dir"]) / "clips" / item["file"]
+
+
+def prepare_original(job):
+    """Keep the full upload and a separate post draft. No transcript, model or render is used."""
+    path = original_path(job)
+    if path is None:
+        raise ValueError("The original file is no longer here. Upload the video again.")
+    if job.get("original"):
+        return job["original"]
+    info = media.probe(path, require_audio=False)
+    if info["duration"] > config.MAX_VIDEO_HOURS * 3600:
+        raise ValueError(f"That video is longer than {config.MAX_VIDEO_HOURS:g} hours, which is the limit.")
+    with _lock:
+        # Repeated clicks and concurrent requests prepare one original and preserve its saved post text.
+        if not job.get("original"):
+            job.update(source_path=str(path), width=info["width"], height=info["height"], duration=info["duration"])
+            job["original"] = {"id": "original", "status": "done", "file": path.name,
+                               "title": Path(job.get("title") or path.name).stem[:100], "description": "", "hashtags": [], "posts": {}}
+            save(job)
+    if not job.get("thumb") and media.save_thumb(Path(job["dir"]), video=path):
+        job["thumb"] = True
+        save(job)
+    return job["original"]
 
 
 def submit(fn):
@@ -1084,7 +1141,7 @@ def slim(job, audio=None) -> int:
     A clip's stretch is cut without re-encoding, which lands on a keyframe a little before the asked time; where
     it really starts is found by matching its sound against the whole video's, as for long videos. If any clip's
     stretch cannot be made, the whole video is left alone. Only with PEAKCUT_TIDY=1."""
-    if not tidies_sources() or job.get("kind") == "live":
+    if not tidies_sources() or job.get("kind") in ("live", "original") or job.get("original"):
         return 0
     if not job.get("clips") and time.time() - float(job.get("empty_since") or 0) < KEEP_EMPTY_DAYS * 86400:
         return 0                         # nothing was clipped: kept a while, in case they press "Clip anyway"
@@ -1351,6 +1408,11 @@ def _facecam(job) -> list | None:
 
 
 def _run_job(job):
+    if job.get("kind") == "original":
+        _set(job, status="running", stage="Preparing original video", error=None)
+        prepare_original(job)
+        _set(job, status="done", stage="Original ready to post", progress=1.0)
+        return
     from concurrent.futures import ThreadPoolExecutor
     d = Path(job["dir"])
     o = job["options"]
