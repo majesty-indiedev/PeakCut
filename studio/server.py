@@ -1255,6 +1255,18 @@ def clip_anyway(jid: str):
     return jobs.public(job)
 
 
+
+@app.put("/api/jobs/{jid}/vocabulary")
+def job_vocabulary(jid: str, body: dict = Body(...)):
+    job = _job_or_404(jid)
+    _throttle("vocabulary:" + ctx.uid(), 20, 600)
+    try:
+        jobs.update_vocabulary(job, body.get("vocabulary", ""))
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, str(e))
+    return jobs.public(job)
+
+
 @app.post("/api/jobs/{jid}/clips/{cid}/render")
 def rerender(jid: str, cid: str, body: dict = Body(...)):
     job = _job_or_404(jid)
