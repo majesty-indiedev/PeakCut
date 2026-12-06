@@ -90,6 +90,9 @@ clip = job["clips"][0]
 check("all generated post text uses the confirmed name", clip["title"] == "Tsopoli tour" and clip["hook"] == "Tsopoli's future" and clip["description"] == "Land in Tsopoli" and clip["hashtags"] == ["Tsopoli"])
 check("old caption caches are invalidated and clips queued", "fixed_words" not in clip and len(queued) == 1)
 check("corrections are visible in the job audit", bool(r.json().get("vocabulary_changes")))
+r = client.put(f"/api/jobs/{job['id']}/vocabulary", json={"vocabulary": "Chopoli => Tsopolly"}, headers=headers)
+check("revising a correction updates all post text", r.status_code == 200 and clip["title"] == "Tsopolly tour" and clip["hook"] == "Tsopolly's future" and clip["description"] == "Land in Tsopolly" and clip["hashtags"] == ["Tsopolly"])
+client.put(f"/api/jobs/{job['id']}/vocabulary", json={"vocabulary": "Chopoli => Tsopoli"}, headers=headers)
 r = other.put(f"/api/jobs/{job['id']}/vocabulary", json={"vocabulary": "Chopoli => Wrong"}, headers=headers)
 check("another account cannot correct this transcript", r.status_code == 404)
 r = client.put(f"/api/jobs/{job['id']}/vocabulary", json={"vocabulary": "100 => 200"}, headers=headers)
@@ -100,7 +103,31 @@ check("a running video cannot be edited", r.status_code == 400)
 job["status"] = "done"
 r = client.put(f"/api/jobs/{job['id']}/vocabulary", json={"vocabulary": ""}, headers=headers)
 check("clearing vocabulary restores the original transcript", r.status_code == 200 and json.loads((folder / "words.json").read_text()) == spoken and (folder / "words.original.json").read_bytes() == backup)
+check("clearing vocabulary restores original post text", clip["title"] == "Chopoli tour" and clip["hook"] == "Chopoli's future" and clip["description"] == "Land in Chopoli" and clip["hashtags"] == ["Chopoli"])
+clip["title"] = "Headline written by the agent"
+client.put(f"/api/jobs/{job['id']}/vocabulary", json={"vocabulary": "Chopoli => Tsopolly"}, headers=headers)
+check("an agent's later text edits are retained", clip["title"] == "Headline written by the agent")
+with ctx.as_user(u.id):
+    legacy = jobs.create({"type": "file", "path": "", "name": "legacy.mp4"}, {"vocabulary": "Chopoli => Tsopoli"}, enqueue=False)
+    legacy.update(status="done", vocabulary_aliases={"Chopoli": "Tsopoli"}, clips=[{"id": "clip01", "start": 0, "end": 20, "status": "done", "title": "Tsopoli tour", "hook": "Tsopoli's future", "description": "Land in Tsopoli", "hashtags": ["Tsopoli"]}])
+    ld = Path(legacy["dir"])
+    (ld / "words.json").write_text(json.dumps(spoken), encoding="utf-8")
+    jobs.save(legacy)
+r = client.put(f"/api/jobs/{legacy['id']}/vocabulary", json={"vocabulary": "Chopoli => Tsopolly"}, headers=headers)
+check("already-corrected legacy clip text can be revised", r.status_code == 200 and legacy["clips"][0]["title"] == "Tsopolly tour")
 jobs.request_render = original_render
+
+resume_file = folder / "resume-originals.json"
+resume_words = [{"w": "land", "s": float(i), "e": i + .8} for i in range(60)]
+resume_file.write_text(json.dumps(resume_words), encoding="utf-8")
+blocks = [(0, 30*16000), (30*16000, 60*16000)]
+if hasattr(jobs, "resume_originals"):
+    prefix = jobs.resume_originals(resume_file, blocks, 1, True)
+    check("an unfinished original block is trimmed on resume", len(prefix) == 30 and prefix[-1]["s"] == 29)
+    check("retranscribing the block cannot duplicate original words", len(prefix + resume_words[30:]) == 60)
+    check("resume before the first checkpoint keeps no unfinished words", jobs.resume_originals(resume_file, blocks, 0, True) == [])
+else:
+    check("an unfinished original block is trimmed on resume", False)
 
 # The same correction must reach clip selection on the real pipeline path.
 media.probe = lambda p: {"duration": 60.0, "width": 1920, "height": 1080}

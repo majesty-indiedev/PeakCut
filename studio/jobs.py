@@ -180,7 +180,7 @@ def public(job) -> dict:
     """What the browser may see: no server paths, no owner id."""
     out = {k: v for k, v in job.items() if k not in HIDDEN}
     out["source"] = {k: v for k, v in job["source"].items() if k != "path"}
-    out["clips"] = [{k: v for k, v in c.items() if k not in ("src", "fixed_words", "fixed_for", "heard", "trans_words", "trans_for")}
+    out["clips"] = [{k: v for k, v in c.items() if k not in ("src", "fixed_words", "fixed_for", "heard", "trans_words", "trans_for", "vocabulary_original_text", "vocabulary_applied_text")}
                     for c in job["clips"] if c.get("status") != "dropped"]
     ai = job.get("ai") or {}
     out["ai"] = {"tokens": ai.get("tokens", 0), "note": ai.get("note", ""), "used": bool(ai.get("model"))}   # never the model, never raw errors
@@ -617,6 +617,33 @@ def save_post_text(job, clip, changes: dict):
 
 
 
+def resume_originals(path, blocks, checkpoint, resuming):
+    if not resuming or not path.exists():
+        return []
+    words = json.loads(path.read_text(encoding="utf-8"))
+    if checkpoint < len(blocks):
+        cutoff = blocks[checkpoint][0] / 16000
+        words = [w for w in words if w["s"] < cutoff]
+    return words
+
+
+_TEXT_FIELDS = ("title", "hook", "description", "hashtags")
+
+
+def _post_snapshot(clip):
+    return {key: list(clip[key]) if isinstance(clip[key], list) else clip[key] for key in _TEXT_FIELDS if key in clip}
+
+
+def _apply_text_aliases(text, aliases):
+    out = dict(text)
+    for key in ("title", "hook", "description"):
+        if isinstance(out.get(key), str):
+            out[key] = vocabulary.post_text(out[key], aliases)
+    if isinstance(out.get("hashtags"), list):
+        out["hashtags"] = [vocabulary.tag(vocabulary.replace(t, aliases).replace(" ", ""), aliases) for t in out["hashtags"]]
+    return out
+
+
 def correct_vocabulary(job, words, check=True):
     spec = (job.get("options") or {}).get("vocabulary", "")
     if not spec:
@@ -640,12 +667,15 @@ def correct_vocabulary(job, words, check=True):
 
 def vocabulary_text(job, clip):
     _, explicit = vocabulary.entries((job.get("options") or {}).get("vocabulary", ""))
-    aliases = {**job.get("vocabulary_aliases", {}), **explicit}
-    for key in ("title", "hook", "description"):
-        if isinstance(clip.get(key), str):
-            clip[key] = vocabulary.post_text(clip[key], aliases)
-    if isinstance(clip.get("hashtags"), list):
-        clip["hashtags"] = [vocabulary.tag(vocabulary.replace(t, aliases).replace(" ", ""), aliases) for t in clip["hashtags"]]
+    aliases = {**job.get("vocabulary_text_aliases", {}), **job.get("vocabulary_aliases", {}), **explicit}
+    current = _post_snapshot(clip)
+    original = clip.setdefault("vocabulary_original_text", _post_snapshot(clip))
+    last = clip.get("vocabulary_applied_text") or {}
+    for key, value in current.items():
+        if key in last and value != last[key]:
+            original[key] = list(value) if isinstance(value, list) else value
+    clip.update(_apply_text_aliases(original, aliases))
+    clip["vocabulary_applied_text"] = _post_snapshot(clip)
 
 
 _vocabulary_running = set()
@@ -675,9 +705,30 @@ def _update_vocabulary(job, value):
     if not original.exists():
         shutil.copyfile(path, original)
     words = json.loads(original.read_text(encoding="utf-8"))
+    _, previous_explicit = vocabulary.entries((job.get("options") or {}).get("vocabulary", ""))
+    previous = {**job.get("vocabulary_aliases", {}), **previous_explicit}
+    previous_text_aliases = job.get("vocabulary_text_aliases", {})
+    reverse = {}
+    for source, target in previous.items():
+        sources = [name for name, value in previous.items() if value.casefold() == target.casefold()]
+        if len(sources) == 1:
+            reverse[target] = source
+    for clip in job.get("clips", []):
+        if "vocabulary_original_text" not in clip:
+            clip["vocabulary_original_text"] = _apply_text_aliases(_post_snapshot(clip), reverse)
+            clip["vocabulary_applied_text"] = _post_snapshot(clip)
     job["options"]["vocabulary"] = spec
-    job.update(vocabulary_aliases={}, vocabulary_changes=[], vocabulary_pending=[])
+    job.update(vocabulary_aliases={}, vocabulary_changes=[], vocabulary_pending=[], vocabulary_text_aliases={})
     words = correct_vocabulary(job, words)
+    replacements = {k.casefold(): v for k, v in job.get("vocabulary_aliases", {}).items()}
+    for source, target in previous.items():
+        replacement = replacements.get(source.casefold())
+        if replacement and replacement != target:
+            job["vocabulary_text_aliases"][target] = replacement
+        if replacement:
+            for earlier, value in previous_text_aliases.items():
+                if value.casefold() == target.casefold():
+                    job["vocabulary_text_aliases"][earlier] = replacement
     path.write_text(json.dumps(words), encoding="utf-8")
     for clip in job.get("clips", []):
         vocabulary_text(job, clip)
@@ -1489,7 +1540,7 @@ def _run_job(job):
     original_path = d / "words.original.json"
     if not original_path.exists() and (d / "words.json").exists():
         shutil.copyfile(d / "words.json", original_path)
-    originals = json.loads(original_path.read_text(encoding="utf-8")) if resuming and original_path.exists() else []
+    originals = resume_originals(original_path, blocks, done_blocks, resuming)
     heard, now_on = {}, [done_blocks]
 
     def hear(i):
